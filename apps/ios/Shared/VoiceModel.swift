@@ -1,0 +1,171 @@
+// Narrator voice clue: train a narrator-vs-other sound classifier from the season's
+// own confident phrases, then score every phrase. Mirrors tools/voice_clips.py,
+// tools/swift/VoiceModel.swift and tools/score_voice.py.
+
+import AVFoundation
+import CoreML
+import CreateML
+import Foundation
+import SoundAnalysis
+
+/// One transcript phrase as written by the pipeline test.
+struct PipelinePhrase {
+    var index: Int, text: String, start: Double, end: Double
+    var subtitleMatch: Double, modelLabel: String, narration: Bool
+    var confidence: Double?   // mean recogniser confidence of the phrase's words
+
+    init?(_ d: [String: Any]) {
+        guard let i = d["index"] as? Int, let s = d["start"] as? Double, let e = d["end"] as? Double else { return nil }
+        index = i; start = s; end = e
+        text = d["text"] as? String ?? ""
+        subtitleMatch = d["subtitleMatch"] as? Double ?? 0
+        modelLabel = d["modelLabel"] as? String ?? ""
+        narration = d["narration"] as? Bool ?? false
+        confidence = d["confidence"] as? Double
+    }
+
+    /// Heard clearly by the recogniser (nil when the pipeline output has no confidence).
+    var clear: Bool? { confidence.map { $0 >= clearConfidence } }
+
+    /// Training label, or nil if the phrase is too short or not confident. Narrator phrases
+    /// may be short (describers often say just "At school."); they are padded to 1 s when cut.
+    var trainingLabel: String? {
+        let dur = end - start
+        if narration && modelLabel == "narration" {                      // subtitles and model agree
+            return dur >= 0.4 && clear != false ? "narrator" : nil        // skip garbled lines
+        }
+        if subtitleMatch >= 0.8 && dur >= 1.0 { return "other" }          // mostly in the subtitles
+        return nil
+    }
+
+    /// A describer's scene header, such as "At the restaurant." or "Later.": short and
+    /// starting with a place or time word. The voice clue never drops these, because
+    /// they are often spoken over loud scene-change music.
+    var isSceneHeader: Bool {
+        let t = text.trimmingCharacters(in: .whitespaces)
+        guard t.split(separator: " ").count <= 6 else { return false }
+        return t.range(of: #"^(at|in|on|inside|outside|back at|back in|later|meanwhile|that night|the next (day|morning)|now)\b"#,
+                       options: [.regularExpression, .caseInsensitive]) != nil
+    }
+}
+
+extension PipelinePhrase {
+    /// Describers don't ask questions, exclaim or trail off. Hand-checking (batch b1) found
+    /// most false narration ends this way ("Ah!", "What?", "I am not..."). Across both shows,
+    /// against the agreed answer keys: precision +0.6 to +1.2 points, recall -0.7 to 0.
+    var soundsLikeDialogue: Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.hasSuffix("?") || t.hasSuffix("!") || t.hasSuffix("...") || t.hasSuffix("…")
+    }
+}
+
+/// At most this many "other" training clips per narrator clip (keeps the classes balanced).
+let otherPerNarrator = 3
+
+let voiceVeto = 0.2         // drop flagged phrases that score below this (if also unclear)
+let voiceRescue = 0.7       // add unflagged phrases above this that aren't in the subtitles (if clear)
+let clearConfidence = 0.8   // recogniser confidence that counts as "heard clearly"
+let shortLineVoice = 0.5    // flagged lines of 1 or 2 words need at least this voice score
+
+/// Mean recogniser confidence of a transcript phrase's words.
+func meanConfidence(_ s: TranscriptSegment) -> Double? {
+    let c = s.words.compactMap(\.confidence)
+    return c.isEmpty ? nil : c.reduce(0, +) / Double(c.count)
+}
+
+/// Write a 16 kHz mono float WAV.
+func writeWAV(_ samples: ArraySlice<Float>, to url: URL) throws {
+    let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: SR, channels: 1, interleaved: false)!
+    let file = try AVAudioFile(forWriting: url, settings: fmt.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+    let chunk = 1 << 16
+    var i = samples.startIndex
+    while i < samples.endIndex {
+        let n = min(chunk, samples.endIndex - i)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(n))!
+        buf.frameLength = AVAudioFrameCount(n)
+        samples[i..<(i + n)].withUnsafeBufferPointer { buf.floatChannelData![0].update(from: $0.baseAddress!, count: n) }
+        try file.write(from: buf)
+        i += n
+    }
+}
+
+/// Cut the confident phrases of one episode into dir/narrator and dir/other.
+func writeTrainingClips(samples: [Float], phrases: [PipelinePhrase], episode: String, dir: URL) throws -> [String: [URL]] {
+    var out: [String: [URL]] = ["narrator": [], "other": []]
+    for p in phrases {
+        guard let label = p.trainingLabel else { continue }
+        var t0 = p.start, t1 = p.end
+        if t1 - t0 < 1.0 { let c = (t0 + t1) / 2; t0 = max(0, c - 0.5); t1 = c + 0.5 }   // pad short clips to 1 s
+        let a = max(0, Int(t0 * SR)), b = min(samples.count, Int(t1 * SR))
+        guard b > a else { continue }
+        let d = dir.appendingPathComponent(label)
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        let url = d.appendingPathComponent(String(format: "%@_%04d.wav", episode, p.index))
+        try writeWAV(samples[a..<b], to: url)
+        out[label]!.append(url)
+    }
+    return out
+}
+
+func trainVoiceModel(_ data: [String: [URL]]) throws -> MLModel {
+    let params = MLSoundClassifier.ModelParameters(validation: .none, maxIterations: 50, overlapFactor: 0.5)
+    return try MLSoundClassifier(trainingData: .filesByLabel(data), parameters: params).model
+}
+
+private final class WindowCollector: NSObject, SNResultsObserving {
+    var windows: [(start: Double, end: Double, p: Double)] = []
+    func request(_ request: SNRequest, didProduce result: SNResult) {
+        guard let r = result as? SNClassificationResult else { return }
+        let s = r.timeRange.start.seconds
+        windows.append((s, s + r.timeRange.duration.seconds, r.classification(forIdentifier: "narrator")?.confidence ?? 0))
+    }
+}
+
+/// Narrator probability for each 0.975 s window (50% overlap) of 16 kHz mono samples (already
+/// decoded, so the episode is read only once in the voice stage).
+func scoreVoiceWindows(model: MLModel, samples: [Float]) throws -> [(start: Double, end: Double, p: Double)] {
+    let request = try SNClassifySoundRequest(mlModel: model)
+    request.overlapFactor = 0.5
+    let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: SR, channels: 1, interleaved: false)!
+    let analyzer = SNAudioStreamAnalyzer(format: fmt)
+    let collector = WindowCollector()
+    try analyzer.add(request, withObserver: collector)
+    let chunk = 1 << 15
+    var i = 0
+    while i < samples.count {
+        let n = min(chunk, samples.count - i)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(n))!
+        buf.frameLength = AVAudioFrameCount(n)
+        samples.withUnsafeBufferPointer { buf.floatChannelData![0].update(from: $0.baseAddress! + i, count: n) }
+        analyzer.analyze(buf, atAudioFramePosition: AVAudioFramePosition(i))
+        i += n
+    }
+    analyzer.completeAnalysis()
+    return collector.windows
+}
+
+/// Mean window score per phrase (windows centred inside it, else the nearest window).
+func phraseVoiceScores(_ windows: [(start: Double, end: Double, p: Double)], _ phrases: [PipelinePhrase]) -> [Double] {
+    let centres = windows.map { ($0.start + $0.end) / 2 }
+    return phrases.map { ph in
+        let inside = centres.indices.filter { centres[$0] >= ph.start && centres[$0] <= ph.end }
+        if !inside.isEmpty { return inside.reduce(0) { $0 + windows[$1].p } / Double(inside.count) }
+        let mid = (ph.start + ph.end) / 2
+        guard let k = centres.indices.min(by: { abs(centres[$0] - mid) < abs(centres[$1] - mid) }) else { return 0 }
+        return windows[k].p
+    }
+}
+
+/// Final narration decision with the voice clue. Drop a flagged phrase only if it sounds
+/// unlike the narrator and was heard unclearly, and isn't a scene header; add one only if it sounds like the
+/// narrator, was heard clearly and isn't in the subtitles. Without confidence, voice alone decides.
+func narrationWithVoice(_ p: PipelinePhrase, voice: Double) -> Bool {
+    if p.soundsLikeDialogue { return false }
+    if p.narration {
+        if p.isSceneHeader { return true }
+        // One- or two-word lines ("Lisa.", "Oh crap.") must sound like the narrator.
+        if p.text.split(separator: " ").count <= 2 && voice < shortLineVoice { return false }
+        return voice >= voiceVeto || p.clear == true
+    }
+    return voice > voiceRescue && p.subtitleMatch < subtitleCandidateThreshold && p.clear != false
+}

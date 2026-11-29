@@ -1,0 +1,19 @@
+# secrets
+env.txt
+# source media and generated audio (large)
+media/
+work/
+output/
+.venv/
+.DS_Store
+__pycache__/
+# app build output, signing, local test data
+apps/ios/build/
+apps/ios/results/
+apps/ios/local.mk
+apps/ios/LocalResources/
+apps/ios/ADLab.xcodeproj/
+apps/ios/LabelClips/
+apps/ios/Narration/
+# private working log (stays on this Mac)
+PROGRESS.md

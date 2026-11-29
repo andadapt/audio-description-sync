@@ -1,0 +1,39 @@
+name: ADLab
+options:
+  bundleIdPrefix: com.andadapt
+  deploymentTarget:
+    iOS: "27.0"
+targets:
+  ADLab:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Shared
+      # Local test data and the OpenSubtitles key stay outside git (see .gitignore). Titles to watch
+      # are downloaded in the app (Library tab); nothing is built in.
+      - path: LocalResources
+        buildPhase: resources
+      # Hand-check clips for the Tuning tab, one folder per batch (make label-clips BATCH=b1).
+      - path: LabelClips
+        type: folder
+        buildPhase: resources
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: AD Sync
+        UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        # Keep listening and playing narration while the phone is locked.
+        UIBackgroundModes: [audio]
+        NSMicrophoneUsageDescription: AD Sync listens to your TV to find where the programme is, so it can play the audio description in time.
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.andadapt.adlab
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"

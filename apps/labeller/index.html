@@ -1,0 +1,288 @@
+<title>Narration Check</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Layout: one centred column; the current clip is the single focal card, the full list folds away below. */
+:root {
+  --bg: #f5f6f8; --surface: #ffffff; --fg: #15181d; --muted: #545b66; --line: #d6dae0;
+  --accent: #1d5fd1; --accent-fg: #ffffff; --accent-soft: #e3ecfb;
+  --ok: #17703c; --ok-soft: #e1f3e8;
+  --font-body: "Atkinson Hyperlegible", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #111418; --surface: #1a1e24; --fg: #eef1f5; --muted: #a7afba; --line: #323a45;
+  --accent: #7fa8f5; --accent-fg: #0d1420; --accent-soft: #1e2b44; --ok: #6fd39a; --ok-soft: #173325; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #111418; --surface: #1a1e24; --fg: #eef1f5; --muted: #a7afba; --line: #323a45;
+  --accent: #7fa8f5; --accent-fg: #0d1420; --accent-soft: #1e2b44; --ok: #6fd39a; --ok-soft: #173325; color-scheme: dark }
+
+body { background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 1.05rem; line-height: 1.5;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+main { max-width: 42rem; margin: 0 auto; padding-block: 1.5rem 3rem; display: grid; gap: 1.25rem; }
+h1 { font-size: 1.7rem; margin: 0; text-wrap: balance; }
+h2 { font-size: 1.25rem; margin: 0; text-wrap: balance; }
+p { margin: 0; }
+.lede { color: var(--muted); max-width: 65ch; }
+.bar { display: flex; flex-wrap: wrap; gap: 0.75rem 1.25rem; align-items: center; }
+.bar label { display: flex; gap: 0.5rem; align-items: center; }
+select, input[type=text] { font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 0.45rem 0.6rem; }
+input[type=text] { width: 100%; box-sizing: border-box; }
+progress { width: 100%; height: 0.6rem; accent-color: var(--accent); }
+.stats { font-variant-numeric: tabular-nums; color: var(--muted); }
+
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 1.25rem; display: grid; gap: 1rem; }
+.where { font-family: var(--font-mono); font-size: 0.9rem; color: var(--muted); }
+.row { display: flex; flex-wrap: wrap; gap: 0.6rem; }
+button { font: inherit; cursor: pointer; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--fg); padding: 0.65rem 1rem; min-height: 44px; }
+button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 700; }
+.answers { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 0.6rem; }
+.answers button { text-align: left; display: grid; gap: 0.1rem; }
+.answers button small { color: var(--muted); }
+.answers button[aria-pressed="true"] { background: var(--ok-soft); border-color: var(--ok); }
+.answers button[aria-pressed="true"]::after { content: "Your answer"; font-size: 0.8rem; color: var(--ok); font-weight: 700; }
+kbd { font-family: var(--font-mono); font-size: 0.85em; border: 1px solid var(--line); border-radius: 4px; padding: 0 0.3em; }
+.transcript { background: var(--accent-soft); border-radius: 8px; padding: 0.75rem; }
+.status { min-height: 1.5em; color: var(--ok); font-weight: 700; }
+.notice { background: var(--accent-soft); border-radius: 10px; padding: 1rem; }
+details { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 0.75rem 1rem; }
+summary { cursor: pointer; font-weight: 700; }
+.list-wrap { overflow-x: auto; margin-top: 0.75rem; }
+table { border-collapse: collapse; width: 100%; font-size: 0.95rem; }
+th, td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+td.num { font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 0.85rem; }
+.link { background: none; border: none; padding: 0; min-height: 0; color: var(--accent); text-decoration: underline; }
+@media (prefers-reduced-motion: no-preference) { button { transition: background-color .15s, border-color .15s; } }
+</style>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=JetBrains+Mono:wght@400&display=swap">
+
+<main>
+  <header style="display:grid;gap:.5rem">
+    <h1>Narration Check</h1>
+    <p class="lede">Listen to each clip from an audio-described episode and say whose voice you hear in the middle of it. Your answers become the hand-checked answer key for the narration detector.</p>
+  </header>
+
+  <section aria-labelledby="progress-h" style="display:grid;gap:.5rem">
+    <h2 id="progress-h" class="visually-hidden" style="position:absolute;left:-9999px">Progress</h2>
+    <div class="bar">
+      <label for="show-filter">Show
+        <select id="show-filter"><option value="all">All shows</option></select>
+      </label>
+      <label for="open-only"><input id="open-only" type="checkbox" checked> Skip clips I've answered</label>
+    </div>
+    <progress id="prog" max="1" value="0" aria-label="Clips checked"></progress>
+    <p id="stats" class="stats">Loading clips…</p>
+  </section>
+
+  <section id="clip" class="card" aria-labelledby="clip-h">
+    <h2 id="clip-h">Loading…</h2>
+    <p id="where" class="where"></p>
+    <div class="row">
+      <button id="play" class="primary" type="button">Play clip</button>
+      <button id="prev" type="button">Previous clip</button>
+      <button id="next" type="button">Next clip</button>
+    </div>
+    <audio id="player" preload="auto"></audio>
+    <fieldset style="border:none;padding:0;margin:0;display:grid;gap:.6rem">
+      <legend style="font-weight:700;margin-bottom:.4rem">In the middle of the clip, whose voice do you hear?</legend>
+      <div class="answers">
+        <button type="button" data-label="narrator" aria-pressed="false"><span>Narrator only <kbd>N</kbd></span><small>The describer, nobody else speaking</small></button>
+        <button type="button" data-label="other" aria-pressed="false"><span>Other voices only <kbd>O</kbd></span><small>Characters, singing, TV in the scene</small></button>
+        <button type="button" data-label="both" aria-pressed="false"><span>Narrator and other voices <kbd>B</kbd></span><small>Both at once, or one after the other</small></button>
+        <button type="button" data-label="none" aria-pressed="false"><span>No speech <kbd>S</kbd></span><small>Music, sound effects or silence</small></button>
+        <button type="button" data-label="unsure" aria-pressed="false"><span>Not sure <kbd>U</kbd></span><small>Can't tell, come back later</small></button>
+      </div>
+    </fieldset>
+    <label for="note" style="display:grid;gap:.3rem">Note, optional (saved with your next answer)
+      <input id="note" type="text" autocomplete="off">
+    </label>
+    <div class="row">
+      <button id="show-text" type="button" aria-expanded="false" aria-controls="transcript">Show what the recogniser heard</button>
+    </div>
+    <p id="transcript" class="transcript" hidden></p>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+    <p class="stats">Keys: <kbd>Space</kbd> or <kbd>P</kbd> plays the clip, the letters above answer, <kbd>←</kbd> and <kbd>→</kbd> move between clips.</p>
+  </section>
+
+  <details>
+    <summary>All clips and your answers</summary>
+    <div class="list-wrap">
+      <table>
+        <thead><tr><th scope="col">Clip</th><th scope="col">Show and time</th><th scope="col">Your answer</th></tr></thead>
+        <tbody id="list"></tbody>
+      </table>
+    </div>
+  </details>
+</main>
+
+<script>
+const LABEL_NAMES = { narrator: "Narrator only", other: "Other voices only", both: "Narrator and other voices", none: "No speech", unsure: "Not sure" };
+const $ = (id) => document.getElementById(id);
+const S = { items: [], labels: {}, current: null, db: null, uid: null, canWrite: true, saving: false };
+
+function fmtTime(sec) {
+  const m = Math.floor(sec / 60), s = (sec - m * 60).toFixed(1).padStart(4, "0");
+  return `${m}:${s}`;
+}
+function spokenTime(sec) {
+  const m = Math.floor(sec / 60), s = Math.round(sec - m * 60);
+  return `${m} minute${m === 1 ? "" : "s"} ${s} second${s === 1 ? "" : "s"}`;
+}
+function visible() {
+  const f = $("show-filter").value;
+  return S.items.filter((it) => f === "all" || it.show === f);
+}
+function queue() {
+  const v = visible();
+  return $("open-only").checked ? v.filter((it) => !S.labels[it.id] || S.labels[it.id].label === "unsure") : v;
+}
+function say(msg) { $("status").textContent = ""; requestAnimationFrame(() => { $("status").textContent = msg; }); }
+
+function renderStats() {
+  const v = visible(), done = v.filter((it) => S.labels[it.id] && S.labels[it.id].label !== "unsure").length;
+  $("prog").max = Math.max(1, v.length); $("prog").value = done;
+  $("stats").textContent = v.length ? `${done} of ${v.length} clips checked.` : "No clips yet.";
+}
+
+function renderClip() {
+  const it = S.current;
+  const answers = document.querySelectorAll(".answers button");
+  if (!it) {
+    $("clip-h").textContent = S.items.length ? "All clips in this view are answered" : "No clips yet";
+    $("where").textContent = S.items.length ? "Untick “Skip clips I've answered” to review them." : "Clips appear here once they're added.";
+    ["play", "prev", "next", "show-text"].forEach((id) => { $(id).disabled = true; });
+    answers.forEach((b) => { b.disabled = true; b.setAttribute("aria-pressed", "false"); });
+    $("transcript").hidden = true;
+    return;
+  }
+  const v = visible(), pos = v.indexOf(it) + 1;
+  $("clip-h").textContent = `Clip ${pos} of ${v.length}: ${it.showName}, episode ${Number(it.episode.slice(1))}, at ${spokenTime(it.start)}`;
+  $("where").textContent = `${it.episode} · ${fmtTime(it.start)} to ${fmtTime(it.end)} · clip starts ${fmtTime(it.clipStart)}`;
+  const audio = $("player");
+  const src = it.audioId ? "/_blob/" + it.audioId : (it.audio || "");
+  if (audio.dataset.src !== src) { audio.pause(); audio.src = src; audio.dataset.src = src; $("play").textContent = "Play clip"; }
+  ["play", "prev", "next", "show-text"].forEach((id) => { $(id).disabled = false; });
+  const mine = S.labels[it.id];
+  answers.forEach((b) => { b.disabled = !S.canWrite; b.setAttribute("aria-pressed", String(!!mine && mine.label === b.dataset.label)); });
+  $("note").value = mine && mine.note ? mine.note : "";
+  $("transcript").textContent = `“${it.text}”`;
+  $("transcript").hidden = $("show-text").getAttribute("aria-expanded") !== "true";
+}
+
+function renderList() {
+  const body = $("list"); body.textContent = "";
+  visible().forEach((it, k) => {
+    const tr = document.createElement("tr");
+    const td1 = document.createElement("td"); td1.className = "num";
+    const btn = document.createElement("button"); btn.type = "button"; btn.className = "link";
+    btn.textContent = `Clip ${k + 1}`; btn.addEventListener("click", () => { S.current = it; renderClip(); $("play").focus(); });
+    td1.appendChild(btn);
+    const td2 = document.createElement("td"); td2.textContent = `${it.showName}, ${it.episode} at ${fmtTime(it.start)}`;
+    const td3 = document.createElement("td"); const l = S.labels[it.id];
+    td3.textContent = l ? LABEL_NAMES[l.label] + (l.note ? ` (note: ${l.note})` : "") : "Not answered";
+    tr.append(td1, td2, td3); body.appendChild(tr);
+  });
+}
+
+function render() { renderStats(); renderClip(); renderList(); }
+
+function pickCurrent() {
+  const q = queue();
+  if (S.current && visible().includes(S.current)) return;
+  S.current = q[0] || null;
+}
+
+function move(dir) {
+  const v = visible(); if (!v.length) return;
+  const i = S.current ? v.indexOf(S.current) : -1;
+  S.current = v[(i + dir + v.length) % v.length];
+  renderClip(); $("play").focus();
+}
+
+async function answer(label) {
+  const it = S.current; if (!it || !S.db || S.saving) return;
+  if (!S.canWrite) { say("You can listen, but this page doesn't let you save answers."); return; }
+  S.saving = true;
+  const body = { item: it.id, show: it.show, episode: it.episode, index: it.index, label, note: $("note").value.trim(), at: new Date().toISOString() };
+  if (S.uid) body.by = S.uid;
+  try {
+    await S.db.collection("labels").doc(it.id).set(body);
+    S.labels[it.id] = body;
+    const q = queue().filter((x) => x !== it);
+    const nextIt = label === "unsure" ? (q.find((x) => visible().indexOf(x) > visible().indexOf(it)) || q[0]) : (q.find((x) => visible().indexOf(x) > visible().indexOf(it)) || q[0]);
+    S.current = nextIt || it;
+    render();
+    say(`Saved: ${LABEL_NAMES[label]}. ` + (nextIt ? "Next clip ready." : "That was the last clip in this view."));
+    $("play").focus();
+  } catch (e) {
+    if (e && e.code === "invalid_argument") { S.canWrite = false; renderClip(); say("This page can't save your answers. Ask the owner for Contributor access."); }
+    else if (e && e.code === "quota_exceeded") say("The answer store is full, so this answer wasn't saved.");
+    else say("That answer didn't save. Check your connection and try again.");
+  } finally { S.saving = false; }
+}
+
+function togglePlay() {
+  const a = $("player"); if (!S.current || !a.src) return;
+  if (a.paused) { a.currentTime = a.ended ? 0 : a.currentTime; a.play().catch(() => say("The clip couldn't play. Try again.")); }
+  else a.pause();
+}
+
+$("play").addEventListener("click", togglePlay);
+$("player").addEventListener("play", () => { $("play").textContent = "Pause clip"; });
+$("player").addEventListener("pause", () => { $("play").textContent = $("player").ended ? "Play clip again" : "Resume clip"; });
+$("player").addEventListener("ended", () => { $("play").textContent = "Play clip again"; });
+$("prev").addEventListener("click", () => move(-1));
+$("next").addEventListener("click", () => move(1));
+$("show-text").addEventListener("click", () => {
+  const open = $("show-text").getAttribute("aria-expanded") !== "true";
+  $("show-text").setAttribute("aria-expanded", String(open));
+  $("show-text").textContent = open ? "Hide what the recogniser heard" : "Show what the recogniser heard";
+  $("transcript").hidden = !open;
+});
+document.querySelectorAll(".answers button").forEach((b) => b.addEventListener("click", () => answer(b.dataset.label)));
+$("show-filter").addEventListener("change", () => { S.current = null; pickCurrent(); render(); });
+$("open-only").addEventListener("change", () => { pickCurrent(); render(); });
+document.addEventListener("keydown", (e) => {
+  if (e.target.closest("input, select, textarea") || e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  const map = { n: "narrator", o: "other", b: "both", s: "none", u: "unsure" };
+  if (k === " " && e.target.tagName === "BUTTON") return; // Space activates the focused button
+  if (k === "p" || k === " ") { e.preventDefault(); togglePlay(); }
+  else if (map[k]) { e.preventDefault(); answer(map[k]); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); move(1); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); move(-1); }
+});
+
+renderClip();
+
+(async () => {
+  const db = await (window.claude?.use ? window.claude.use("db") : null);
+  if (!db) {
+    $("stats").textContent = "Answers can't be loaded here. Open this page on claude.ai while signed in.";
+    $("clip-h").textContent = "Clips unavailable";
+    return;
+  }
+  S.db = db;
+  const user = await window.claude.use("user");
+  if (user) {
+    try { S.uid = await user.id(); } catch (_) {}
+    try { const c = await user.can("data.write"); if (c === false) S.canWrite = false; } catch (_) {}
+  }
+  const timer = setTimeout(() => { if (!S.items.length) $("stats").textContent = "The clip list can't be reached yet. It will appear when the connection returns."; }, 10000);
+  db.collection("items").onSnapshot((snap) => {
+    if (!snap.metadata.fromCache) clearTimeout(timer);
+    S.items = snap.docs.map((d) => d.data()).sort((a, b) => (a.order - b.order) || (a.id < b.id ? -1 : 1));
+    const shows = [...new Map(S.items.map((it) => [it.show, it.showName])).entries()];
+    const sel = $("show-filter"), keep = sel.value;
+    sel.textContent = ""; sel.append(new Option("All shows", "all"));
+    shows.forEach(([v, n]) => sel.append(new Option(n, v)));
+    sel.value = shows.some(([v]) => v === keep) ? keep : "all";
+    if (S.current) S.current = S.items.find((x) => x.id === S.current.id) || null;
+    pickCurrent(); render();
+  }, () => { clearTimeout(timer); $("stats").textContent = "The clip list couldn't be loaded."; });
+  db.collection("labels").onSnapshot((snap) => {
+    S.labels = {}; snap.docs.forEach((d) => { S.labels[d.id] = d.data(); });
+    pickCurrent(); render();
+  }, () => say("Saved answers couldn't be loaded."));
+})();
+</script>
