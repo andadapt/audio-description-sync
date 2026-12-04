@@ -20,6 +20,21 @@ struct LibraryTitle: Identifiable, Codable, Hashable {
     var stage: Stage
     var message: String = ""     // progress or error, in words
     var episodes: [String] = []  // "E01", … or ["FILM"]
+    /// Times processing has been carried on automatically after the app stopped part-way, with no
+    /// step finished since. After two, it waits for the person, so a step that always stops the app
+    /// can't keep restarting it.
+    var resumes: Int? = nil
+}
+
+/// How far one episode has got. The steps, in the order processing does them.
+struct EpisodeStatus: Identifiable {
+    let id: String               // "E01", or "FILM"
+    var subtitles = false
+    var narration = false        // the narration has been found (transcript, subtitles, language model)
+    var voice = false            // checked against the describer's voice (done across the whole title)
+    var fingerprints = false     // the Sync tab can recognise it
+    var cleaned = false          // the narration has been cleaned up for playing
+    var ready: Bool { narration && voice && fingerprints && cleaned }
 }
 
 @MainActor @Observable
@@ -33,6 +48,22 @@ final class Library {
 
     init() {
         load()
+        // Carry on with processing that stopped part-way (the app was closed or stopped by iOS).
+        // One title after another, in library order. Then make any ready title's missing fingerprints
+        // or cleaned narration (titles from older versions of the app), so watching starts at once.
+        let stopped = titles.filter { $0.stage == .needsProcessing && ($0.resumes ?? 0) > 0 }.map(\.id)
+        Task {
+            for id in stopped {
+                if let t = titles.first(where: { $0.id == id }) { await process(t) }
+            }
+            for t in titles where t.stage == .ready {
+                let files = audioFiles(t), dirs = narrationDirs(t), key = cacheKey(t)
+                let prepared = await Task.detached(priority: .utility) {
+                    WatchPrep.isPrepared(files: files, narrationDirs: dirs, key: key)
+                }.value
+                if !prepared { await prepareForWatching(t, quietly: true) }
+            }
+        }
         // South Park S28 used to be built into the app; drop its old caches (it's downloaded now).
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         for d in ["Fingerprints/south-park-s28", "CleanNarration/south-park-s28"] { try? FileManager.default.removeItem(at: caches.appendingPathComponent(d)) }
@@ -59,19 +90,39 @@ final class Library {
         return [folder(t).appendingPathComponent("results")]
     }
 
-    /// "E02" -> "Episode 2: The Woman in the Hat", from the names in the download.
+    /// "E02" -> "E02 - The Woman in the Hat", from the names in the download (without the show's name,
+    /// which some downloads repeat in every file name).
     func episodeNames(_ t: LibraryTitle) -> [String: String] {
         let url = folder(t).appendingPathComponent("original_names.json")
         let orig = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [String: String] ?? [:]
         var out: [String: String] = [:]
         for ep in t.episodes {
-            let n = Int(ep.dropFirst()) ?? 0
             var title = ((orig[ep] ?? "") as NSString).deletingPathExtension
             // Drop the "[S28.E02]" / "S28E02 -" prefix and separators.
             title = title.replacingOccurrences(of: #"^\s*\[?[Ss]\d+\s*[\.\-_ ]?\s*[Ee]\d+\]?\s*[-–:.]?\s*"#, with: "", options: .regularExpression)
-            out[ep] = ep == "FILM" ? t.name : (title.isEmpty ? "Episode \(n)" : "Episode \(n): \(title)")
+            title = String(Self.dropShowName(title, show: t.name).drop { " -–:._".contains($0) })
+            out[ep] = ep == "FILM" ? t.name : (title.isEmpty ? ep : "\(ep) - \(title)")
         }
         return out
+    }
+
+    /// "The Lord of the Rings The Rings of Power - Adar" -> "Adar" for the title "The Lord of the Rings:
+    /// The Rings of Power - Season 1 (2022)". Compares letters and digits only, so punctuation differences
+    /// don't matter. Unchanged if the name doesn't start with the show's name (or is only the show's name).
+    nonisolated static func dropShowName(_ name: String, show: String) -> String {
+        let base = show.replacingOccurrences(of: #"\s*[-–:]?\s*(Season|Series)\s+\d+.*$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"\s*\(\d{4}\)\s*$"#, with: "", options: .regularExpression)
+        let want = base.lowercased().filter { $0.isLetter || $0.isNumber }
+        guard !want.isEmpty else { return name }
+        var got = "", i = name.startIndex
+        while i < name.endIndex, got.count < want.count {
+            let c = name[i]
+            if c.isLetter || c.isNumber { got += c.lowercased() }
+            i = name.index(after: i)
+        }
+        guard got == want else { return name }
+        let rest = name[i...].drop { " -–:.,_".contains($0) }
+        return rest.isEmpty ? name : String(rest)
     }
 
     /// A short name for caches (fingerprints, cleaned narration).
@@ -85,10 +136,23 @@ final class Library {
         for d in dirs {
             guard let data = try? Data(contentsOf: d.appendingPathComponent("title.json")),
                   var t = try? JSONDecoder().decode(LibraryTitle.self, from: data) else { continue }
-            // Work that was interrupted (the app closed) has to be started again.
+            // Work that was interrupted (the app closed). A download starts again; processing carries on
+            // from the last finished step (see `process`), by itself unless that keeps failing.
             if t.stage == .processing || t.stage == .unzipping || t.stage == .downloading {
+                let wasProcessing = t.stage == .processing
                 t.stage = FileManager.default.fileExists(atPath: d.appendingPathComponent("audio").path) ? .needsProcessing : .failed
-                t.message = t.stage == .failed ? "The download didn't finish. Delete this and download it again." : "Processing was interrupted."
+                if t.stage == .failed {
+                    t.message = "The download didn't finish. Delete this and download it again."
+                } else if wasProcessing && (t.resumes ?? 0) < 2 {
+                    t.resumes = (t.resumes ?? 0) + 1
+                    t.message = "Processing stopped part-way. Carrying on from where it got to."
+                } else {
+                    t.resumes = nil
+                    t.message = wasProcessing
+                        ? "Processing stopped part-way more than once at the same step. Keep the app open and choose Find the narration to carry on."
+                        : "Processing was interrupted. Choose Find the narration to carry on."
+                }
+                try? JSONEncoder().encode(t).write(to: d.appendingPathComponent("title.json"))
             }
             list.append(t)
         }
@@ -253,73 +317,143 @@ final class Library {
     }
 
     /// Add the fingerprints and cleaned narration to a title whose narration is already found.
-    func prepareForWatching(_ t: LibraryTitle) async {
+    /// `quietly`: done by itself when the app opens, so no announcement when it's finished.
+    func prepareForWatching(_ t: LibraryTitle, quietly: Bool = false) async {
         guard processingID == nil, t.stage == .ready else { return }
         processingID = t.id
         UIApplication.shared.isIdleTimerDisabled = true
-        defer { processingID = nil; UIApplication.shared.isIdleTimerDisabled = false }
+        defer { processingID = nil; currentEpisode = nil; UIApplication.shared.isIdleTimerDisabled = false }
         let id = t.id, before = t.message
         do {
-            try await WatchPrep.prepare(files: audioFiles(t), narrationDirs: narrationDirs(t), key: cacheKey(t)) { msg in
+            try await WatchPrep.prepare(files: audioFiles(t), narrationDirs: narrationDirs(t), key: cacheKey(t)) { msg, ep in
+                self.currentEpisode = ep
                 self.update(id) { $0.message = msg }
             }
             update(id) { $0.message = before.hasPrefix("Ready") ? before : "Ready to watch." }
-            AccessibilityNotification.Announcement("\(t.name) is ready to watch.").post()
+            if !quietly { AccessibilityNotification.Announcement("\(t.name) is ready to watch.").post() }
         } catch {
             update(id) { $0.message = "Couldn't prepare for watching: \(error.localizedDescription)" }
         }
     }
 
     private(set) var processingID: String?
+    /// The episode being worked on now (nil between episodes, or in a step for the whole title).
+    private(set) var currentEpisode: String?
+
+    /// How far each episode has got, from the files on disk. Reads every episode's results, so call
+    /// it off the main thread.
+    nonisolated static func episodeStatuses(audio: [URL], folder: URL, cacheKey: String) -> [EpisodeStatus] {
+        let results = folder.appendingPathComponent("results"), subs = folder.appendingPathComponent("subs")
+        let name = { (f: URL) in f.deletingPathExtension().lastPathComponent }
+        let pipelines = audio.map { results.appendingPathComponent("\(name($0))_pipeline.json") }
+        let narr = WatchPrep.narration(files: audio, dirs: [results])
+        let fpDir = WatchPrep.fingerprintDir(cacheKey)
+        return audio.enumerated().map { i, f in
+            let ep = name(f), srt = subs.appendingPathComponent("\(ep).srt")
+            var s = EpisodeStatus(id: ep)
+            s.subtitles = FileManager.default.fileExists(atPath: srt.path)
+            s.narration = upToDate(pipelines[i], inputs: [f, srt])
+            s.voice = s.narration && upToDate(results.appendingPathComponent("\(ep)_voice.json"), inputs: pipelines)
+            s.fingerprints = FingerprintCatalog.isSaved(files: [f], dir: fpDir)
+            s.cleaned = s.voice && WatchPrep.cleaned(f, intervals: narr[ep] ?? [], key: cacheKey) != nil
+            return s
+        }
+    }
+
+    /// The modification date of a file, or nil if it doesn't exist.
+    private nonisolated static func modified(_ u: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: u.path))?[.modificationDate] as? Date
+    }
+
+    /// A saved result is up to date if it is newer than every input it was made from.
+    private nonisolated static func upToDate(_ result: URL, inputs: [URL]) -> Bool {
+        guard let r = modified(result) else { return false }
+        return inputs.allSatisfy { (modified($0) ?? .distantPast) <= r }
+    }
 
     /// Find the narration in every episode (transcribe, subtitles if any, the language model, then
     /// the narrator voice model across the title), and save the timings for the Sync tab.
-    func process(_ t: LibraryTitle) async {
+    /// Each step's results are saved as it finishes, and a step whose results are already saved (and
+    /// newer than its inputs) is skipped, so processing that stopped part-way carries on from there.
+    /// `fresh`: do every step again (Find the narration again).
+    func process(_ t: LibraryTitle, fresh: Bool = false) async {
         guard processingID == nil else { return }
         let status = languageModelStatus()
         guard status == "available" else {
-            update(t.id) { $0.stage = .failed; $0.message = "Apple Intelligence is needed to find the narration, and it's \(status)." }
+            update(t.id) { $0.stage = .failed; $0.message = "Apple Intelligence is needed to find the narration, and it's \(status)."; $0.resumes = nil }
             return
         }
         processingID = t.id
         UIApplication.shared.isIdleTimerDisabled = true      // keep the phone awake while processing
-        defer { processingID = nil; UIApplication.shared.isIdleTimerDisabled = false }
+        defer { processingID = nil; currentEpisode = nil; UIApplication.shared.isIdleTimerDisabled = false }
+        let id = t.id
         let files = audioFiles(t)
         let results = folder(t).appendingPathComponent("results"), subs = folder(t).appendingPathComponent("subs")
         try? FileManager.default.createDirectory(at: results, withIntermediateDirectories: true)
+        if fresh {
+            for f in (try? FileManager.default.contentsOfDirectory(at: results, includingPropertiesForKeys: nil)) ?? [] {
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
+        /// A step finished and was saved: progress, so stopping again may carry on by itself.
+        func stepDone() { update(id) { $0.resumes = nil } }
         let started = Date()
         var inputs: [VoiceEpisodeInput] = []
         do {
             for (n, f) in files.enumerated() {
                 let ep = f.deletingPathExtension().lastPathComponent
-                let srt = (try? String(contentsOf: subs.appendingPathComponent("\(ep).srt"), encoding: .utf8)) ?? ""
+                let srtURL = subs.appendingPathComponent("\(ep).srt")
+                let out = results.appendingPathComponent("\(ep)_pipeline.json")
+                if Self.upToDate(out, inputs: [f, srtURL]),
+                   let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: out))) as? [[String: Any]] {
+                    inputs.append(VoiceEpisodeInput(name: ep, audio: f, phrases: rows.compactMap(PipelinePhrase.init)))
+                    continue
+                }
+                let srt = (try? String(contentsOf: srtURL, encoding: .utf8)) ?? ""
                 let label = files.count == 1 ? "" : "Episode \(n + 1) of \(files.count): "
-                update(t.id) { $0.stage = .processing; $0.message = "\(label)starting." }
-                let id = t.id
+                currentEpisode = ep
+                update(id) { $0.stage = .processing; $0.message = "\(label)starting." }
                 let r = try await runEpisodePipeline(audio: f, srt: srt) { msg in
                     Task { @MainActor in self.update(id) { $0.message = "\(label)\(msg)." } }
                 }
-                try JSONSerialization.data(withJSONObject: r.phrases, options: [.prettyPrinted]).write(to: results.appendingPathComponent("\(ep)_pipeline.json"))
+                try JSONSerialization.data(withJSONObject: r.phrases, options: [.prettyPrinted]).write(to: out, options: .atomic)
                 inputs.append(VoiceEpisodeInput(name: ep, audio: f, phrases: r.phrases.compactMap(PipelinePhrase.init)))
+                stepDone()
             }
-            update(t.id) { $0.message = "Learning the describer's voice." }
-            let id = t.id
-            let v = try await runVoiceStage(inputs, tmp: FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(t.id)")) { msg in
-                Task { @MainActor in self.update(id) { $0.message = msg.prefix(1).uppercased() + msg.dropFirst() + "." } }
+            // The voice step learns the describer across the whole title, so it's redone if any
+            // episode's results are newer than its own.
+            let pipelines = files.map { results.appendingPathComponent("\($0.deletingPathExtension().lastPathComponent)_pipeline.json") }
+            let voices = files.map { results.appendingPathComponent("\($0.deletingPathExtension().lastPathComponent)_voice.json") }
+            currentEpisode = nil
+            if !voices.allSatisfy({ Self.upToDate($0, inputs: pipelines) }) {
+                update(id) { $0.stage = .processing; $0.message = "Learning the describer's voice." }
+                let v = try await runVoiceStage(inputs, tmp: FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(id)")) { msg in
+                    Task { @MainActor in self.update(id) { $0.message = msg.prefix(1).uppercased() + msg.dropFirst() + "." } }
+                }
+                for e in v.episodes {
+                    try JSONSerialization.data(withJSONObject: e.phrases, options: [.prettyPrinted]).write(to: results.appendingPathComponent("\(e.name)_voice.json"), options: .atomic)
+                }
+                stepDone()
             }
-            for e in v.episodes {
-                try JSONSerialization.data(withJSONObject: e.phrases, options: [.prettyPrinted]).write(to: results.appendingPathComponent("\(e.name)_voice.json"))
+            // Ready the Sync tab: fingerprints and voice-isolated narration (each episode saved as it's done).
+            // Its first message comes before any work; each later one means an episode was saved.
+            update(id) { $0.stage = .processing }
+            var messages = 0
+            try await WatchPrep.prepare(files: files, narrationDirs: narrationDirs(t), key: cacheKey(t)) { msg, ep in
+                messages += 1
+                self.currentEpisode = ep
+                self.update(id) { $0.message = msg; if messages > 1 { $0.resumes = nil } }
             }
-            // Ready the Sync tab: fingerprints and voice-isolated narration.
-            try await WatchPrep.prepare(files: files, narrationDirs: narrationDirs(t), key: cacheKey(t)) { msg in
-                self.update(id) { $0.message = msg }
+            currentEpisode = nil
+            let lines = voices.reduce(0) { n, u in
+                let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: u))) as? [[String: Any]] ?? []
+                return n + rows.filter { $0["narration"] as? Bool == true }.count
             }
-            let lines = v.episodes.reduce(0) { $0 + $1.phrases.filter { $0["narration"] as? Bool == true }.count }
             let mins = Int(Date().timeIntervalSince(started) / 60)
-            update(t.id) { $0.stage = .ready; $0.message = "Ready to watch. Found \(lines) narration lines, in \(mins) minute\(mins == 1 ? "" : "s")." }
+            update(id) { $0.stage = .ready; $0.resumes = nil; $0.message = "Ready to watch. Found \(lines) narration lines, in \(mins) minute\(mins == 1 ? "" : "s")." }
             AccessibilityNotification.Announcement("\(t.name) is ready to watch.").post()
         } catch {
-            update(t.id) { $0.stage = .failed; $0.message = "Processing failed: \(error.localizedDescription)" }
+            update(id) { $0.stage = .failed; $0.resumes = nil; $0.message = "Processing failed: \(error.localizedDescription). Choose Find the narration to carry on from where it got to." }
         }
     }
 }

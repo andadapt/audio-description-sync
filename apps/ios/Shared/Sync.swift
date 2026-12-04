@@ -51,77 +51,154 @@ final class FingerprintCatalog: @unchecked Sendable {
     var hashCount: Int { H.count }
     func duration(_ ep: Int) -> Double { Double(audio[ep].count) / SR }
 
-    /// Build from audio files (decoded in parallel). Order of `files` sets episode numbers.
-    static func build(files: [URL]) async throws -> FingerprintCatalog {
-        let parts = try await withThrowingTaskGroup(of: (Int, [Int16], [(hash: UInt32, t: Int32)]).self) { g in
-            for (i, f) in files.enumerated() {
-                g.addTask {
-                    let x = try decode(f)
-                    let (S, frames, bins) = spectrogram(x)
-                    let h = hashes(peaks(S, frames, bins))
-                    var q = [Int16](repeating: 0, count: x.count)
-                    for k in 0..<x.count { q[k] = Int16(max(-32767, min(32767, x[k] * 32767))) }
-                    return (i, q, h)
-                }
-            }
-            var out: [(Int, [Int16], [(hash: UInt32, t: Int32)])] = []
-            for try await p in g { out.append(p) }
-            return out.sorted { $0.0 < $1.0 }
+    /// One episode's fingerprints (sorted by hash) and its reference audio.
+    struct Part {
+        var audio: [Int16] = []
+        var H: [UInt32] = [], T: [Int32] = []
+    }
+
+    /// Fingerprint one audio file. Peak memory is about 12 bytes per 16 kHz sample (an hour-long
+    /// episode: about 700 MB), so the episodes of a season are done one at a time.
+    static func makePart(_ f: URL) throws -> Part {
+        var p = Part()
+        var h: [(hash: UInt32, t: Int32)]
+        do {
+            let x = try decode(f)
+            do {
+                let (S, frames, bins) = spectrogram(x)
+                h = hashes(peaks(S, frames, bins))
+            }   // the spectrogram (the largest buffer) is freed here
+            p.audio = [Int16](repeating: 0, count: x.count)
+            for k in 0..<x.count { p.audio[k] = Int16(max(-32767, min(32767, x[k] * 32767))) }
         }
+        h.sort { $0.hash < $1.hash }
+        p.H = h.map(\.hash); p.T = h.map(\.t)
+        return p
+    }
+
+    /// Join episodes' parts into a catalog; `names[i]` is part i's episode. Each part is already sorted
+    /// by hash, so they are merged rather than sorted again.
+    static func assemble(names: [String], parts: [Part]) -> FingerprintCatalog {
         let c = FingerprintCatalog()
-        var all: [(UInt32, Int32, UInt16)] = []
-        for (i, q, h) in parts {
-            c.names.append(files[i].deletingPathExtension().lastPathComponent)
-            c.audio.append(q)
-            all.reserveCapacity(all.count + h.count)
-            for e in h { all.append((e.hash, e.t, UInt16(i))) }
+        c.names = names
+        c.audio = parts.map(\.audio)
+        let total = parts.reduce(0) { $0 + $1.H.count }
+        c.H.reserveCapacity(total); c.T.reserveCapacity(total); c.E.reserveCapacity(total)
+        // Each part's next hash (UInt64.max once it's used up); take the smallest each time.
+        let k = parts.count
+        var next = [Int](repeating: 0, count: k)
+        var head = parts.map { $0.H.isEmpty ? UInt64.max : UInt64($0.H[0]) }
+        for _ in 0..<total {
+            var best = 0
+            for i in 1..<max(1, k) where head[i] < head[best] { best = i }
+            let j = next[best]
+            c.H.append(UInt32(head[best])); c.T.append(parts[best].T[j]); c.E.append(UInt16(best))
+            next[best] = j + 1
+            head[best] = j + 1 < parts[best].H.count ? UInt64(parts[best].H[j + 1]) : .max
         }
-        all.sort { $0.0 < $1.0 }
-        c.H = all.map(\.0); c.T = all.map(\.1); c.E = all.map(\.2)
         return c
     }
 
-    // MARK: Saved catalogs. The fingerprints never change for a given set of AD files, so build them
-    // once (when a show is prepared) and load them afterwards. The key file records the format
-    // version and each source file's name, size and modification date; any change rebuilds.
-
-    private static let formatVersion = 1
-
-    static func key(for files: [URL]) -> String {
-        let parts = files.map { f -> String in
-            let a = try? FileManager.default.attributesOfItem(atPath: f.path)
-            let size = (a?[.size] as? NSNumber)?.intValue ?? 0
-            let date = (a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            return "\(f.lastPathComponent):\(size):\(Int(date))"
-        }
-        return "v\(formatVersion)|" + parts.joined(separator: "|")
+    /// Build from audio files, in memory (no saving). Order of `files` sets episode numbers.
+    static func build(files: [URL]) throws -> FingerprintCatalog {
+        assemble(names: files.map { $0.deletingPathExtension().lastPathComponent }, parts: try files.map(makePart))
     }
 
-    /// Load the saved catalog in `dir` if it was built from these files, else build and save it.
+    // MARK: Saved catalogs. The fingerprints never change for a given AD file, so each episode's are
+    // built once (when a show is prepared) and loaded afterwards: <dir>/<episode>.fp, with
+    // <episode>.fpkey recording the format version and the source file's name, size and modification
+    // date; any change rebuilds that episode. Saving per episode means a long season is built one
+    // episode at a time, and a build that was stopped carries on from the next episode.
+
+    private static let formatVersion = 2
+
+    static func key(for file: URL) -> String {
+        let a = try? FileManager.default.attributesOfItem(atPath: file.path)
+        let size = (a?[.size] as? NSNumber)?.intValue ?? 0
+        let date = (a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "v\(formatVersion)|\(file.lastPathComponent):\(size):\(Int(date))"
+    }
+
+    private static func partURLs(_ file: URL, dir: URL) -> (data: URL, key: URL) {
+        let ep = file.deletingPathExtension().lastPathComponent
+        return (dir.appendingPathComponent("\(ep).fp"), dir.appendingPathComponent("\(ep).fpkey"))
+    }
+
+    /// True if every file's fingerprints are saved in `dir` and up to date.
+    static func isSaved(files: [URL], dir: URL) -> Bool {
+        files.allSatisfy { f in
+            let u = partURLs(f, dir: dir)
+            return (try? String(contentsOf: u.key, encoding: .utf8)) == key(for: f) && FileManager.default.fileExists(atPath: u.data.path)
+        }
+    }
+
+    /// Load the saved fingerprints in `dir`, building (and saving) any episode that is missing or out
+    /// of date first.
     static func loadOrBuild(files: [URL], dir: URL) async throws -> (catalog: FingerprintCatalog, built: Bool) {
-        let keyURL = dir.appendingPathComponent("catalog.key"), dataURL = dir.appendingPathComponent("catalog.bin")
-        let k = key(for: files)
-        if (try? String(contentsOf: keyURL, encoding: .utf8)) == k, let c = try? load(dataURL) { return (c, false) }
-        let c = try await build(files: files)
+        let built = try await buildMissing(files: files, dir: dir)
+        let parts = try await Task.detached(priority: .userInitiated) {
+            try files.map { try load(partURLs($0, dir: dir).data) }
+        }.value
+        let names = files.map { $0.deletingPathExtension().lastPathComponent }
+        let c = await Task.detached(priority: .userInitiated) { assemble(names: names, parts: parts) }.value
+        return (c, built)
+    }
+
+    /// Build and save, one at a time, the fingerprints of every episode that is missing or out of date
+    /// in `dir`. `progress(done, total)` is called after each. Returns true if any were built.
+    @discardableResult
+    static func buildMissing(files: [URL], dir: URL,
+                             progress: (@Sendable (Int, Int) async -> Void)? = nil) async throws -> Bool {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try c.save(dataURL)
-        try k.write(to: keyURL, atomically: true, encoding: .utf8)
-        return (c, true)
-    }
-
-    private func save(_ url: URL) throws {
-        var d = Data()
-        func put<T>(_ a: [T]) {
-            var n = UInt64(a.count); d.append(Data(bytes: &n, count: 8))
-            a.withUnsafeBytes { d.append(contentsOf: $0) }
+        // The old one-file catalog (format 1) and episodes no longer in the title.
+        let keep = Set(files.map { $0.deletingPathExtension().lastPathComponent })
+        for f in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
+            let ext = f.pathExtension
+            let old = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map { $0 < Date(timeIntervalSinceNow: -3600) } ?? true
+            if f.lastPathComponent.hasPrefix("catalog.") || ((ext == "fp" || ext == "fpkey") && !keep.contains(f.deletingPathExtension().lastPathComponent))
+                || (ext == "tmp" && old) {
+                try? FileManager.default.removeItem(at: f)
+            }
         }
-        put(Array(names.joined(separator: "\n").utf8))
-        for q in audio { put(q) }
-        put(H); put(T); put(E)
-        try d.write(to: url, options: .atomic)
+        let todo = files.filter { !isSaved(files: [$0], dir: dir) }
+        for (n, f) in todo.enumerated() {
+            let u = partURLs(f, dir: dir)
+            try? FileManager.default.removeItem(at: u.key)
+            try await Task.detached(priority: .userInitiated) {
+                try save(try makePart(f), to: u.data)
+            }.value
+            try key(for: f).write(to: u.key, atomically: true, encoding: .utf8)
+            await progress?(n + 1, todo.count)
+        }
+        return !todo.isEmpty
     }
 
-    private static func load(_ url: URL) throws -> FingerprintCatalog {
+    /// Written piece by piece (no second copy of the whole part in memory), then moved into place.
+    private static func save(_ p: Part, to url: URL) throws {
+        // A name of its own, so two builds of the same episode (Library and Watch tab) can't mix.
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
+        FileManager.default.createFile(atPath: tmp.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: tmp)
+        func put<T>(_ a: [T]) throws {
+            var n = UInt64(a.count)
+            try fh.write(contentsOf: Data(bytes: &n, count: 8))
+            try a.withUnsafeBytes { b in
+                guard let base = b.baseAddress, b.count > 0 else { return }
+                try fh.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: b.count, deallocator: .none))
+            }
+        }
+        do {
+            try put(p.audio); try put(p.H); try put(p.T)
+            try fh.close()
+        } catch { try? fh.close(); try? FileManager.default.removeItem(at: tmp); throw error }
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+        } else {
+            try FileManager.default.moveItem(at: tmp, to: url)
+        }
+    }
+
+    private static func load(_ url: URL) throws -> Part {
         let d = try Data(contentsOf: url, options: .mappedIfSafe)
         var pos = 0
         func get<T>(_: T.Type) throws -> [T] {
@@ -137,12 +214,10 @@ final class FingerprintCatalog: @unchecked Sendable {
             pos += bytes
             return a
         }
-        let c = FingerprintCatalog()
-        c.names = String(decoding: try get(UInt8.self), as: UTF8.self).split(separator: "\n").map(String.init)
-        for _ in c.names { c.audio.append(try get(Int16.self)) }
-        c.H = try get(UInt32.self); c.T = try get(Int32.self); c.E = try get(UInt16.self)
-        guard c.T.count == c.H.count, c.E.count == c.H.count else { throw CocoaError(.fileReadCorruptFile) }
-        return c
+        var p = Part()
+        p.audio = try get(Int16.self); p.H = try get(UInt32.self); p.T = try get(Int32.self)
+        guard p.T.count == p.H.count else { throw CocoaError(.fileReadCorruptFile) }
+        return p
     }
 
     private func lowerBound(_ h: UInt32) -> Int {

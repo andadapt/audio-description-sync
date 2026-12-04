@@ -49,21 +49,34 @@ enum WatchPrep {
 
     /// True if both the fingerprints and every episode's cleaned narration are up to date.
     static func isPrepared(files: [URL], narrationDirs: [URL], key: String) -> Bool {
-        let fp = fingerprintDir(key).appendingPathComponent("catalog.key")
-        guard (try? String(contentsOf: fp, encoding: .utf8)) == FingerprintCatalog.key(for: files) else { return false }
+        guard FingerprintCatalog.isSaved(files: files, dir: fingerprintDir(key)) else { return false }
         let narr = narration(files: files, dirs: narrationDirs)
         return files.allSatisfy { cleaned($0, intervals: narr[$0.deletingPathExtension().lastPathComponent] ?? [], key: key) != nil }
     }
 
-    /// Build the fingerprints and clean every episode's narration. `progress` gets plain-language steps.
+    /// Build the fingerprints and clean every episode's narration. `progress` gets plain-language steps
+    /// and the episode being worked on.
     static func prepare(files: [URL], narrationDirs: [URL], key: String,
-                        progress: @escaping @MainActor (String) -> Void) async throws {
-        await progress("Preparing the fingerprints for following the programme.")
-        _ = try await FingerprintCatalog.loadOrBuild(files: files, dir: fingerprintDir(key))
+                        progress: @escaping @MainActor (String, String?) -> Void) async throws {
+        // One episode at a time, each saved as it's done, so a stop part-way loses at most one episode.
+        let dir = fingerprintDir(key)
+        let name = { (f: URL) in f.deletingPathExtension().lastPathComponent }
+        let todo = files.filter { !FingerprintCatalog.isSaved(files: [$0], dir: dir) }
+        func fpMessage(_ n: Int) -> String {
+            todo.count == 1 ? "Preparing the fingerprints for following the programme."
+                            : "Preparing the fingerprints for following the programme, \(n) of \(todo.count)."
+        }
+        if let first = todo.first {
+            await progress(fpMessage(1), name(first))
+            try await FingerprintCatalog.buildMissing(files: files, dir: dir) { done, total in
+                if done < total { await progress(fpMessage(done + 1), name(todo[done])) }
+            }
+        }
         let narr = narration(files: files, dirs: narrationDirs)
-        for (n, f) in files.enumerated() {
-            await progress(files.count == 1 ? "Cleaning up the narration." : "Cleaning up the narration, episode \(n + 1) of \(files.count).")
-            _ = await clean(f, intervals: narr[f.deletingPathExtension().lastPathComponent] ?? [], key: key)
+        let toClean = files.filter { cleaned($0, intervals: narr[name($0)] ?? [], key: key) == nil }
+        for (n, f) in toClean.enumerated() {
+            await progress(toClean.count == 1 ? "Cleaning up the narration." : "Cleaning up the narration, \(n + 1) of \(toClean.count).", name(f))
+            _ = await clean(f, intervals: narr[name(f)] ?? [], key: key)
         }
     }
 }

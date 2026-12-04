@@ -136,7 +136,7 @@ final class SyncController {
             status = "Loading the season's fingerprints…"
             do {
                 let files = episodeFiles, dir = WatchPrep.fingerprintDir(show)
-                let saved = FileManager.default.fileExists(atPath: dir.appendingPathComponent("catalog.key").path)
+                let saved = FingerprintCatalog.isSaved(files: files, dir: dir)
                 if !saved { status = "Preparing the season's fingerprints. This happens once."; announce(status) }
                 catalog = try await FingerprintCatalog.loadOrBuild(files: files, dir: dir).catalog
             } catch { fail("The episodes couldn't be prepared."); return }

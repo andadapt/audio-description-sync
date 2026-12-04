@@ -1,6 +1,8 @@
 // Library tab: your titles first, one status line each. "Add a show or movie" opens the AudioVault
 // search; adding downloads, gets subtitles and finds the narration by itself. Tapping a ready title
-// lists its episodes; choosing one opens the Watch tab and starts listening.
+// lists its episodes; choosing one opens the Watch tab and starts listening. Each title also has
+// Watch (the whole season) and Manage actions (VoiceOver actions, or touch and hold); Manage shows
+// each episode's progress, and each ready episode has a Watch this episode action.
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -10,6 +12,7 @@ struct LibraryView: View {
     @Environment(AudioVault.self) private var vault
     @Environment(Library.self) private var library
     @Environment(SyncController.self) private var sync
+    @Environment(AppNavigation.self) private var nav
     @State private var path: [LibraryRoute] = []
 
     var body: some View {
@@ -34,6 +37,17 @@ struct LibraryView: View {
                             }
                             .accessibilityElement(children: .combine)
                         }
+                        // VoiceOver: swipe up or down for these. Everyone else: touch and hold.
+                        // Watch starts the whole season (the app works out the episode); to choose one,
+                        // open the title, or use an episode's Watch in Manage.
+                        .accessibilityActions {
+                            if t.stage == .ready { Button("Watch") { watch(t) } }
+                            Button("Manage") { path.append(.manage(t.id)) }
+                        }
+                        .contextMenu {
+                            if t.stage == .ready { Button("Watch") { watch(t) } }
+                            Button("Manage") { path.append(.manage(t.id)) }
+                        }
                     }
                 } header: { Text("Your library") }
             }
@@ -47,6 +61,11 @@ struct LibraryView: View {
             }
             .task { await vault.refreshSignedIn() }
         }
+    }
+
+    /// Start watching the whole title: the app works out which episode is on (a film: the film).
+    private func watch(_ t: LibraryTitle) {
+        sync.watch(t, episode: t.episodes == ["FILM"] ? t.episodes.first : nil, library: library, nav: nav)
     }
 
     /// One line per title: what it's doing, in words.
@@ -204,10 +223,28 @@ struct ManageTitleView: View {
     var onDeleted: () -> Void
     @Environment(Library.self) private var library
     @Environment(SyncController.self) private var sync
+    @Environment(AppNavigation.self) private var nav
     @AppStorage(Developer.key) private var developer = false
     @State private var importing = false
     @State private var importMessage = ""
     @State private var confirmDelete = false
+    @State private var statuses: [EpisodeStatus]?
+
+    private func watch(_ t: LibraryTitle, _ ep: String) {
+        sync.watch(t, episode: ep, library: library, nav: nav)
+    }
+
+    /// Where one episode is up to, in words.
+    private func episodeStatus(_ s: EpisodeStatus, _ t: LibraryTitle) -> String {
+        if library.processingID == t.id && library.currentEpisode == s.id { return "Working on it now. \(t.message)" }
+        let subs = s.subtitles ? "" : " No subtitles."
+        if s.ready { return "Ready." + subs }
+        let steps = [("narration found", s.narration), ("describer's voice checked", s.voice),
+                     ("fingerprints made", s.fingerprints), ("narration cleaned up", s.cleaned)]
+        let done = steps.filter(\.1).map(\.0), todo = steps.filter { !$0.1 }.map(\.0)
+        if done.isEmpty { return "Not started." + subs }
+        return "Done: \(done.joined(separator: ", ")). Still to do: \(todo.joined(separator: ", "))." + subs
+    }
 
     var body: some View {
         if let t = library.titles.first(where: { $0.id == id }) {
@@ -228,7 +265,7 @@ struct ManageTitleView: View {
                     }
                     if !importMessage.isEmpty { Text(importMessage) }
                     if t.stage == .needsProcessing || t.stage == .ready || (t.stage == .failed && !t.episodes.isEmpty) {
-                        Button(t.stage == .ready ? "Find the narration again" : "Find the narration") { Task { await library.process(t) } }
+                        Button(t.stage == .ready ? "Find the narration again" : "Find the narration") { Task { await library.process(t, fresh: t.stage == .ready) } }
                             .disabled(library.processingID != nil)
                     }
                     if developer, t.stage == .ready, !library.isWatchPrepared(t) {
@@ -238,9 +275,40 @@ struct ManageTitleView: View {
                 } footer: {
                     Text("Subtitles help the app tell the describer apart from the characters. After adding them, find the narration again.")
                 }
+                if !t.episodes.isEmpty {
+                    Section {
+                        if let statuses {
+                            let names = library.episodeNames(t)
+                            ForEach(statuses) { s in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(names[s.id] ?? s.id)
+                                    Text(episodeStatus(s, t)).font(.footnote).foregroundStyle(.secondary)
+                                }
+                                .accessibilityElement(children: .combine)
+                                .accessibilityActions {
+                                    if t.stage == .ready && s.ready { Button("Watch this episode") { watch(t, s.id) } }
+                                }
+                                .contextMenu {
+                                    if t.stage == .ready && s.ready { Button("Watch this episode") { watch(t, s.id) } }
+                                }
+                            }
+                        } else {
+                            Text("Checking the episodes…")
+                        }
+                    } header: {
+                        Text(statuses.map { s in "Episodes: \(s.filter(\.ready).count) of \(s.count) ready" } ?? "Episodes")
+                    }
+                }
                 Section { Button("Delete from library", role: .destructive) { confirmDelete = true } }
             }
             .navigationTitle("Manage")
+            // Look again whenever the title's progress changes.
+            .task(id: "\(t.message)|\(library.processingID ?? "")|\(library.currentEpisode ?? "")") {
+                let audio = library.audioFiles(t), folder = library.folder(t), key = library.cacheKey(t)
+                statuses = await Task.detached(priority: .utility) {
+                    Library.episodeStatuses(audio: audio, folder: folder, cacheKey: key)
+                }.value
+            }
             .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "srt") ?? .plainText, .plainText],
                           allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r {
