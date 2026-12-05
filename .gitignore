@@ -1,5 +1,6 @@
 # secrets
 env.txt
+.env
 # source media and generated audio (large)
 media/
 work/
