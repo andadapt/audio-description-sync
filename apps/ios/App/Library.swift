@@ -34,7 +34,33 @@ struct EpisodeStatus: Identifiable {
     var voice = false            // checked against the describer's voice (done across the whole title)
     var fingerprints = false     // the Sync tab can recognise it
     var cleaned = false          // the narration has been cleaned up for playing
+    /// How much of what was said the subtitles account for (0 to 1), from the last time the narration
+    /// was found with these subtitles; nil if there are none or they've changed since.
+    var subtitleMatch: Double?
+    var subtitleSource: SubtitleSource?
     var ready: Bool { narration && voice && fingerprints && cleaned }
+    var subtitleFit: SubtitleFit? { subtitleMatch.map(SubtitleFit.init) }
+}
+
+/// How well an episode's subtitles fit what's said. Measured on South Park S28 and Bob's Burgers S15
+/// (2026-12-05): the right subtitles account for 70 to 91% of the words heard (the rest is mostly
+/// narration); another episode's subtitles 1 to 4%. In between: a different cut or a loose version.
+enum SubtitleFit {
+    case good, partial, poor
+    init(_ match: Double) { self = match >= 0.55 ? .good : match >= 0.25 ? .partial : .poor }
+    var words: String {
+        switch self {
+        case .good: return "Good match."
+        case .partial: return "Partial match. Some of what's said isn't in them."
+        case .poor: return "Poor match. They may be for a different episode or version."
+        }
+    }
+}
+
+/// Where an episode's subtitles came from, saved next to them as subs/<episode>.json.
+struct SubtitleSource: Codable, Sendable {
+    var version: SubtitleVersion?    // from OpenSubtitles
+    var fileName: String?            // added from Files
 }
 
 @MainActor @Observable
@@ -255,6 +281,7 @@ final class Library {
             let code = t.episodes == ["FILM"] ? "FILM" : episodeCode(from: u.lastPathComponent)
             guard let code, t.episodes.contains(code), let data = try? Data(contentsOf: u) else { continue }
             try? data.write(to: dir.appendingPathComponent("\(code).srt"))
+            Self.saveSource(SubtitleSource(fileName: u.lastPathComponent), dir: dir, episode: code)
             n += 1
         }
         if n > 0, t.stage == .ready { update(t.id) { $0.stage = .needsProcessing; $0.message = "Subtitles added. Process again to use them." } }
@@ -262,6 +289,87 @@ final class Library {
     }
 
     private(set) var fetchingSubtitlesID: String?
+
+    // MARK: Choosing an episode's subtitles
+
+    private var features: [String: (id: Int, imdb: Int?)] = [:]
+
+    /// What to search OpenSubtitles for: the show's feature (looked up once per title), season and episode.
+    private func searchTerms(_ t: LibraryTitle, episode ep: String) async throws -> (feature: (id: Int, imdb: Int?), season: Int?, episode: Int?) {
+        let parts = TitleParts(t.name)
+        let isShow = t.kind == .show && t.episodes != ["FILM"]
+        let feature: (id: Int, imdb: Int?)
+        if let f = features[t.id] { feature = f } else {
+            feature = try await OpenSubtitles.shared.findFeature(parts, isShow: isShow)
+            features[t.id] = feature
+        }
+        return (feature, isShow ? parts.season : nil, isShow ? Int(ep.dropFirst()) : nil)
+    }
+
+    /// The English versions of one episode's subtitles on OpenSubtitles. Costs no downloads.
+    func subtitleVersions(_ t: LibraryTitle, episode ep: String) async throws -> [SubtitleVersion] {
+        let s = try await searchTerms(t, episode: ep)
+        return try await OpenSubtitles.shared.versions(feature: s.feature, season: s.season, episode: s.episode)
+    }
+
+    /// Download a version and make it the episode's subtitles (uses one of the day's downloads).
+    private func saveSubtitles(_ t: LibraryTitle, episode ep: String, version: SubtitleVersion) async throws {
+        let dir = folder(t).appendingPathComponent("subs")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let (srt, left) = try await OpenSubtitles.shared.download(fileID: version.fileID)
+        if let left { UserDefaults.standard.set(left, forKey: "subs.remaining"); UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "subs.remainingAt") }
+        try srt.write(to: dir.appendingPathComponent("\(ep).srt"), atomically: true, encoding: .utf8)
+        Self.saveSource(SubtitleSource(version: version), dir: dir, episode: ep)
+    }
+
+    /// Use this version for the episode, then find that episode's narration again by itself.
+    func useSubtitles(_ t: LibraryTitle, episode ep: String, version: SubtitleVersion) async throws {
+        try await saveSubtitles(t, episode: ep, version: version)
+        Task { await subtitlesChanged(t) }
+    }
+
+    /// Use a subtitle file from Files for one episode, whatever it's called, then find that episode's
+    /// narration again. False if it couldn't be read.
+    func useSubtitleFile(_ url: URL, for t: LibraryTitle, episode ep: String) -> Bool {
+        let ok = url.startAccessingSecurityScopedResource()
+        defer { if ok { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return false }
+        let dir = folder(t).appendingPathComponent("subs")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard (try? data.write(to: dir.appendingPathComponent("\(ep).srt"))) != nil else { return false }
+        Self.saveSource(SubtitleSource(fileName: url.lastPathComponent), dir: dir, episode: ep)
+        Task { await subtitlesChanged(t) }
+        return true
+    }
+
+    /// One episode's subtitles changed: processing redoes only that episode (and the voice check,
+    /// which spans the title). If something else is being processed, it waits for Find the narration.
+    private func subtitlesChanged(_ t: LibraryTitle) async {
+        guard let t2 = titles.first(where: { $0.id == t.id }), t2.stage == .ready || t2.stage == .needsProcessing || t2.stage == .failed else { return }
+        guard processingID == nil else {
+            update(t.id) { $0.stage = .needsProcessing; $0.message = "Subtitles changed. Choose Find the narration when the other title is done." }
+            return
+        }
+        await process(t2)
+    }
+
+    nonisolated static func saveSource(_ src: SubtitleSource, dir: URL, episode ep: String) {
+        if let data = try? JSONEncoder().encode(src) { try? data.write(to: dir.appendingPathComponent("\(ep).json")) }
+    }
+    nonisolated static func loadSource(dir: URL, episode ep: String) -> SubtitleSource? {
+        (try? Data(contentsOf: dir.appendingPathComponent("\(ep).json"))).flatMap { try? JSONDecoder().decode(SubtitleSource.self, from: $0) }
+    }
+
+    /// Of the words heard, the share the subtitles account for (each phrase weighted by its words).
+    nonisolated static func subtitleMatch(pipeline: URL) -> Double? {
+        guard let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: pipeline))) as? [[String: Any]] else { return nil }
+        var all = 0.0, hit = 0.0
+        for r in rows {
+            let n = Double(((r["text"] as? String) ?? "").split(whereSeparator: \.isWhitespace).count)
+            all += n; hit += n * ((r["subtitleMatch"] as? Double) ?? 0)
+        }
+        return all > 0 ? hit / all : nil
+    }
 
     /// Get English subtitles from OpenSubtitles for every episode that has none yet.
     func fetchSubtitles(_ t: LibraryTitle) async {
@@ -283,10 +391,8 @@ final class Library {
                 update(t.id) { $0.message = "Getting subtitles, \(n + 1) of \(missing.count)…" }
                 do {
                     let epNum = Int(ep.dropFirst())
-                    let file = try await OpenSubtitles.shared.bestFile(feature: feature, season: isShow ? parts.season : nil, episode: isShow ? epNum : nil)
-                    let (srt, left) = try await OpenSubtitles.shared.download(fileID: file)
-                    if let left { UserDefaults.standard.set(left, forKey: "subs.remaining"); UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "subs.remainingAt") }
-                    try srt.write(to: dir.appendingPathComponent("\(ep).srt"), atomically: true, encoding: .utf8)
+                    let best = try await OpenSubtitles.shared.bestFile(feature: feature, season: isShow ? parts.season : nil, episode: isShow ? epNum : nil)
+                    try await saveSubtitles(t, episode: ep, version: best)
                     got += 1
                 } catch SubtitleError.quota(let m) {
                     problems.append("the daily limit was reached. \(m)"); break
@@ -356,6 +462,10 @@ final class Library {
             s.voice = s.narration && upToDate(results.appendingPathComponent("\(ep)_voice.json"), inputs: pipelines)
             s.fingerprints = FingerprintCatalog.isSaved(files: [f], dir: fpDir)
             s.cleaned = s.voice && WatchPrep.cleaned(f, intervals: narr[ep] ?? [], key: cacheKey) != nil
+            if s.subtitles {
+                s.subtitleSource = loadSource(dir: subs, episode: ep)
+                if s.narration { s.subtitleMatch = subtitleMatch(pipeline: pipelines[i]) }
+            }
             return s
         }
     }

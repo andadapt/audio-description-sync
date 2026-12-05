@@ -69,6 +69,12 @@ final class SyncController {
     var chosenEpisode: String? {
         didSet {
             UserDefaults.standard.set(chosenEpisode, forKey: "sync.episode.\(titleID)")
+            // Listening to one episode and another (or "not sure") is chosen: load what that needs.
+            if phase == .listening, sessionFiles != wantedFiles {
+                stop(quietly: true)
+                Task { await start() }
+                return
+            }
             applyEpisodeChoice()
             if phase == .listening, let engine {
                 anchor = nil; player?.stop()
@@ -84,6 +90,14 @@ final class SyncController {
         work.async { engine.onlyEpisode = i }
     }
 
+    /// The episodes the loaded fingerprints and narration cover: the chosen episode alone, or the
+    /// whole title when the viewer isn't sure which is on.
+    private var sessionFiles: [URL] = []
+    private var wantedFiles: [URL] {
+        if let ep = chosenEpisode, let f = episodeFiles.first(where: { $0.deletingPathExtension().lastPathComponent == ep }) { return [f] }
+        return episodeFiles
+    }
+
     func use(id: String, name: String, files: [URL], narrationDirs: [URL], cacheKey: String, episodeNames: [String: String] = [:]) {
         self.episodeNames = episodeNames
         guard id != titleID || files != episodeFiles else { return }
@@ -91,7 +105,7 @@ final class SyncController {
         titleID = id; titleName = name; episodeFiles = files; self.narrationDirs = narrationDirs; show = cacheKey
         let saved = UserDefaults.standard.string(forKey: "sync.episode.\(id)")
         chosenEpisode = files.contains { $0.deletingPathExtension().lastPathComponent == saved } ? saved : nil
-        catalog = nil
+        catalog = nil; sessionFiles = []
         if let p = player { p.detach(); player = nil }
         narrationEpisodes = 0; clipCount = 0; cleanedEpisodes = 0
     }
@@ -99,7 +113,7 @@ final class SyncController {
     func forget() {
         if phase == .listening { stop() }
         titleID = ""; titleName = ""; episodeFiles = []; narrationDirs = []; show = ""; episodeNames = [:]
-        catalog = nil
+        catalog = nil; sessionFiles = []
         if let p = player { p.detach(); player = nil }
         narrationEpisodes = 0; clipCount = 0; cleanedEpisodes = 0
     }
@@ -112,11 +126,11 @@ final class SyncController {
         var out: [URL] = []
         var announced = false
         cleanedEpisodes = 0
-        for (n, src) in episodeFiles.enumerated() {
+        for (n, src) in sessionFiles.enumerated() {
             let iv = byEp[src.deletingPathExtension().lastPathComponent] ?? []
             if WatchPrep.cleaned(src, intervals: iv, key: show) == nil {
                 // Normally done when the title was prepared in the Library; make anything missing.
-                status = "Cleaning up the narration, episode \(n + 1) of \(episodeFiles.count). This happens once."
+                status = "Cleaning up the narration, episode \(n + 1) of \(sessionFiles.count). This happens once."
                 if !announced { announce(status); announced = true }
             }
             if let f = await WatchPrep.clean(src, intervals: iv, key: show) { out.append(f); cleanedEpisodes += 1 } else { out.append(src) }
@@ -126,20 +140,28 @@ final class SyncController {
 
     func start() async {
         guard phase == .idle || { if case .failed = phase { return true }; return false }() else { return }
+        phase = .preparing      // before any wait, so a second start (say, from an episode switch) stops here
         guard await AVAudioApplication.requestRecordPermission() else {
             fail("AD Sync can't use the microphone. Turn it on in Settings, Privacy and Security, Microphone.")
             return
         }
         guard !episodeFiles.isEmpty else { fail("Add a show or movie in the Library tab first. When it says ready, come back here."); return }
-        phase = .preparing
+        // Only what's needed: the chosen episode, or every episode when the viewer isn't sure.
+        let files = wantedFiles
+        if files != sessionFiles {
+            catalog = nil
+            if let p = player { p.detach(); player = nil }
+            sessionFiles = files
+        }
         if catalog == nil {
-            status = "Loading the season's fingerprints…"
+            let what = files.count == 1 && episodeFiles.count > 1 ? "the episode's" : "the season's"
+            status = "Loading \(what) fingerprints…"
             do {
-                let files = episodeFiles, dir = WatchPrep.fingerprintDir(show)
+                let dir = WatchPrep.fingerprintDir(show)
                 let saved = FingerprintCatalog.isSaved(files: files, dir: dir)
-                if !saved { status = "Preparing the season's fingerprints. This happens once."; announce(status) }
+                if !saved { status = "Preparing \(what) fingerprints. This happens once."; announce(status) }
                 catalog = try await FingerprintCatalog.loadOrBuild(files: files, dir: dir).catalog
-            } catch { fail("The episodes couldn't be prepared."); return }
+            } catch { sessionFiles = []; fail("The episodes couldn't be prepared."); return }
         }
         guard let catalog else { return }
         let engine = SyncEngine(catalog: catalog)
@@ -291,7 +313,8 @@ final class SyncController {
         }
     }
 
-    func stop() {
+    /// `quietly`: when switching episode, so VoiceOver doesn't say "Stopped." before listening again.
+    func stop(quietly: Bool = false) {
         observers.forEach(NotificationCenter.default.removeObserver); observers = []
         micFile = nil      // closes the recording
         isPaused = false
@@ -304,7 +327,7 @@ final class SyncController {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
         phase = .idle; confident = false; episode = nil; position = nil
         status = "Stopped."
-        announce(status)
+        if !quietly { announce(status) }
         lastAnnounced = nil
     }
 

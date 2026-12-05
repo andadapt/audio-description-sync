@@ -44,6 +44,17 @@ struct TitleParts {
     }
 }
 
+/// One version of an episode's subtitles on OpenSubtitles.
+struct SubtitleVersion: Identifiable, Sendable, Codable {
+    let fileID: Int
+    let release: String          // e.g. "South.Park.S28E02.1080p.WEB.H264"
+    let downloads: Int
+    let hearingImpaired: Bool    // includes sound descriptions ([door slams])
+    let trusted: Bool            // uploaded by someone OpenSubtitles trusts
+    let uploaded: Date?
+    var id: Int { fileID }
+}
+
 actor OpenSubtitles {
     static let shared = OpenSubtitles()
     private let api = URL(string: "https://api.opensubtitles.com/api/v1/")!
@@ -99,8 +110,9 @@ actor OpenSubtitles {
         return (id, imdb)
     }
 
-    /// The best English subtitle file for an episode (or the film): most downloaded, not machine translated.
-    func bestFile(feature: (id: Int, imdb: Int?), season: Int?, episode: Int?) async throws -> Int {
+    /// Every English version of an episode's (or the film's) subtitles, most downloaded first. Machine
+    /// translations and "foreign parts only" files are left out. Searching costs no downloads.
+    func versions(feature: (id: Int, imdb: Int?), season: Int?, episode: Int?) async throws -> [SubtitleVersion] {
         var q: [(String, String)] = [("languages", "en")]
         if let season, let episode {
             q += [("parent_feature_id", "\(feature.id)"), ("season_number", "\(season)"), ("episode_number", "\(episode)")]
@@ -111,11 +123,26 @@ actor OpenSubtitles {
         }
         let j = try await request("subtitles", query: q)
         let items = ((j["data"] as? [[String: Any]]) ?? []).compactMap { $0["attributes"] as? [String: Any] }
-        let usable = items.filter { ($0["machine_translated"] as? Bool) != true && !(($0["files"] as? [[String: Any]]) ?? []).isEmpty }
-        guard let best = usable.max(by: { ($0["download_count"] as? Int ?? 0) < ($1["download_count"] as? Int ?? 0) }),
-              let file = (best["files"] as? [[String: Any]])?.first?["file_id"] as? Int
+        let iso = ISO8601DateFormatter()
+        let out: [SubtitleVersion] = items.compactMap { a in
+            guard (a["machine_translated"] as? Bool) != true, (a["ai_translated"] as? Bool) != true,
+                  (a["foreign_parts_only"] as? Bool) != true,
+                  let file = (a["files"] as? [[String: Any]])?.first?["file_id"] as? Int else { return nil }
+            let release = ((a["release"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return SubtitleVersion(fileID: file, release: release.isEmpty ? "Unnamed version" : release,
+                                   downloads: a["download_count"] as? Int ?? 0,
+                                   hearingImpaired: a["hearing_impaired"] as? Bool ?? false,
+                                   trusted: a["from_trusted"] as? Bool ?? false,
+                                   uploaded: (a["upload_date"] as? String).flatMap { iso.date(from: $0) })
+        }
+        return out.sorted { $0.downloads > $1.downloads }
+    }
+
+    /// The best English subtitle file for an episode (or the film): the most downloaded version.
+    func bestFile(feature: (id: Int, imdb: Int?), season: Int?, episode: Int?) async throws -> SubtitleVersion {
+        guard let best = try await versions(feature: feature, season: season, episode: episode).first
         else { throw SubtitleError.notFound(episode.map { "episode \($0)" } ?? "this film") }
-        return file
+        return best
     }
 
     /// Download one subtitle file as text. Returns the text and how many downloads remain today.

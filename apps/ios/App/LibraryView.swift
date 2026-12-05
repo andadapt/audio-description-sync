@@ -1,12 +1,12 @@
 // Library tab: your titles first, one status line each. "Add a show or movie" opens the AudioVault
 // search; adding downloads, gets subtitles and finds the narration by itself. Tapping a ready title
 // lists its episodes; choosing one opens the Watch tab and starts listening. Each title also has
-// Watch (the whole season) and Manage actions (VoiceOver actions, or touch and hold); Manage shows
-// each episode's progress, and each ready episode has a Watch this episode action.
+// Watch (the whole season) and Manage actions (VoiceOver actions, or touch and hold); Manage lists the
+// episodes first (a ready one is a button that watches it) with upkeep below.
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum LibraryRoute: Hashable { case add, title(String), manage(String) }
+enum LibraryRoute: Hashable { case add, title(String), manage(String), subtitles(String), subtitleVersions(String, String) }
 
 struct LibraryView: View {
     @Environment(AudioVault.self) private var vault
@@ -57,6 +57,8 @@ struct LibraryView: View {
                 case .add: AddTitleView { path = [] }
                 case .title(let id): TitleView(id: id) { path.append(.manage(id)) }
                 case .manage(let id): ManageTitleView(id: id) { path = [] }
+                case .subtitles(let id): SubtitlesView(id: id)
+                case .subtitleVersions(let id, let ep): SubtitleVersionsView(id: id, episode: ep)
                 }
             }
             .task { await vault.refreshSignedIn() }
@@ -234,7 +236,7 @@ struct ManageTitleView: View {
         sync.watch(t, episode: ep, library: library, nav: nav)
     }
 
-    /// Where one episode is up to, in words.
+    /// Where one episode is up to, in words: short when it's ready, the steps left when it isn't.
     private func episodeStatus(_ s: EpisodeStatus, _ t: LibraryTitle) -> String {
         if library.processingID == t.id && library.currentEpisode == s.id { return "Working on it now. \(t.message)" }
         let subs = s.subtitles ? "" : " No subtitles."
@@ -246,60 +248,84 @@ struct ManageTitleView: View {
         return "Done: \(done.joined(separator: ", ")). Still to do: \(todo.joined(separator: ", "))." + subs
     }
 
+    /// One episode (or the film). Ready: a button, double-tap to watch. Not ready: where it's up to.
+    @ViewBuilder
+    private func episodeRow(_ s: EpisodeStatus, _ t: LibraryTitle, name: String) -> some View {
+        let label = VStack(alignment: .leading, spacing: 2) {
+            Text(name)
+            Text(episodeStatus(s, t)).font(.footnote).foregroundStyle(.secondary)
+        }
+        if t.stage == .ready && s.ready {
+            let current = sync.titleID == t.id && sync.isBusy && sync.chosenEpisode == s.id
+            Button { watch(t, s.id) } label: { label }
+                .foregroundStyle(.primary)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityValue(current ? "Now watching" : "")
+                .accessibilityHint("Opens Watch and starts listening for this episode.")
+                .accessibilityActions { Button("Watch this episode") { watch(t, s.id) } }
+                .contextMenu { Button("Watch this episode") { watch(t, s.id) } }
+        } else {
+            label.accessibilityElement(children: .combine)
+        }
+    }
+
     var body: some View {
         if let t = library.titles.first(where: { $0.id == id }) {
+            let film = t.episodes == ["FILM"]
+            let subs = library.subtitleCount(t), missingSubs = !t.episodes.isEmpty && subs < t.episodes.count
+            // The title's own status only when it says something the episodes don't: busy or stuck.
+            let showMessage = t.stage != .ready || library.processingID == t.id || library.fetchingSubtitlesID == t.id
             List {
-                Section {
-                    Text(t.message.isEmpty ? "No status." : t.message)
-                        .accessibilityAddTraits(.updatesFrequently)
-                    LabeledContent(t.episodes == ["FILM"] ? "Film" : "Episodes", value: t.episodes == ["FILM"] ? "1 file" : "\(t.episodes.count)")
-                    LabeledContent("Subtitles", value: "\(library.subtitleCount(t)) of \(t.episodes.count)")
+                // The episodes first: a ready one is a double-tap away.
+                if !t.episodes.isEmpty {
+                    Section {
+                        if let statuses {
+                            let names = library.episodeNames(t)
+                            ForEach(statuses) { s in episodeRow(s, t, name: film ? t.name : (names[s.id] ?? s.id)) }
+                        } else {
+                            Text("Checking the episodes…")
+                        }
+                    } header: {
+                        if film { Text("Film") } else {
+                            Text(statuses.map { s in "Episodes: \(s.filter(\.ready).count) of \(s.count) ready" } ?? "Episodes")
+                        }
+                    }
                 }
                 Section {
-                    if !t.episodes.isEmpty && library.subtitleCount(t) < t.episodes.count {
+                    if showMessage && !t.message.isEmpty {
+                        Text(t.message).accessibilityAddTraits(.updatesFrequently)
+                    }
+                    if missingSubs {
+                        LabeledContent("Subtitles", value: "\(subs) of \(t.episodes.count)")
                         Button("Get subtitles from OpenSubtitles") { Task { await library.fetchSubtitles(t) } }
                             .disabled(library.fetchingSubtitlesID != nil || library.processingID != nil)
+                            .accessibilityHint("Subtitles help the app tell the describer apart from the characters.")
                     }
-                    if !t.episodes.isEmpty {
+                    if missingSubs {
                         Button("Add subtitle files") { importing = true }
+                            .accessibilityHint("Subtitles help the app tell the describer apart from the characters. After adding them, find the narration again.")
                     }
                     if !importMessage.isEmpty { Text(importMessage) }
                     if t.stage == .needsProcessing || t.stage == .ready || (t.stage == .failed && !t.episodes.isEmpty) {
                         Button(t.stage == .ready ? "Find the narration again" : "Find the narration") { Task { await library.process(t, fresh: t.stage == .ready) } }
                             .disabled(library.processingID != nil)
+                            .accessibilityHint("About a minute per episode. Keep the app open.")
                     }
                     if developer, t.stage == .ready, !library.isWatchPrepared(t) {
                         Button("Prepare for watching") { Task { await library.prepareForWatching(t) } }
                             .disabled(library.processingID != nil)
                     }
-                } footer: {
-                    Text("Subtitles help the app tell the describer apart from the characters. After adding them, find the narration again.")
                 }
-                if !t.episodes.isEmpty {
-                    Section {
-                        if let statuses {
-                            let names = library.episodeNames(t)
-                            ForEach(statuses) { s in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(names[s.id] ?? s.id)
-                                    Text(episodeStatus(s, t)).font(.footnote).foregroundStyle(.secondary)
-                                }
-                                .accessibilityElement(children: .combine)
-                                .accessibilityActions {
-                                    if t.stage == .ready && s.ready { Button("Watch this episode") { watch(t, s.id) } }
-                                }
-                                .contextMenu {
-                                    if t.stage == .ready && s.ready { Button("Watch this episode") { watch(t, s.id) } }
-                                }
-                            }
-                        } else {
-                            Text("Checking the episodes…")
+                Section {
+                    if !t.episodes.isEmpty {
+                        NavigationLink(value: LibraryRoute.subtitles(t.id)) {
+                            Text(statuses.map { "Subtitles, " + SubtitlesView.summary($0) } ?? "Subtitles")
                         }
-                    } header: {
-                        Text(statuses.map { s in "Episodes: \(s.filter(\.ready).count) of \(s.count) ready" } ?? "Episodes")
+                        .accessibilityHint("Check how well each episode's subtitles match, and choose a different version.")
                     }
+                    Button("Delete from library", role: .destructive) { confirmDelete = true }
                 }
-                Section { Button("Delete from library", role: .destructive) { confirmDelete = true } }
             }
             .navigationTitle("Manage")
             // Look again whenever the title's progress changes.
