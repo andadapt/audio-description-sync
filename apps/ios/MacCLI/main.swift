@@ -125,6 +125,18 @@ case "synctest":
         let f = $0.split(separator: ":").compactMap { Double($0) }; return f.count == 2 ? (f[0], f[1]) : nil }
     let engine = SyncEngine(catalog: cat)
     if freeRun { engine.settleSeconds = SETTLE_S }
+    // ADVERTS=1: detect advert breaks (watch-through mode). AD_DEBUG=1 prints each free check's evidence.
+    if ProcessInfo.processInfo.environment["ADVERTS"] == "1" { engine.detectAdverts = true }
+    let env = ProcessInfo.processInfo.environment
+    if let v = env["AD_MIN_PEAKS"].flatMap(Int.init) { AD_MIN_PEAKS = v }
+    if let v = env["AD_MAX_VOTES"].flatMap(Int.init) { AD_MAX_VOTES = v }
+    if let v = env["AD_CHECKS"].flatMap(Int.init) { AD_CHECKS = v }
+    if let v = env["AD_WEAK"].flatMap(Double.init) { AD_WEAK = v }
+    if let v = env["AD_LEVEL"].flatMap(Double.init) { AD_LEVEL = v }
+    if let v = env["AD_MAX_NEAR"].flatMap(Int.init) { AD_MAX_NEAR = v }
+    if let v = env["AD_NARRATION"].flatMap(Double.init) { AD_NARRATION = v }
+    if env["AD_NARRATION_RESET"] == "1" { AD_NARRATION_RESET = true }
+    if env["AD_DEBUG"] == "1" { engine.adDebug = { t, c, l, p in print(String(format: "ADDBG %.1f %.2f %.2f %d %d %d %d", t, c, l, p.peaks, p.near, p.best, p.second)) } }
     if let only = ProcessInfo.processInfo.environment["ONLY_EP"], let i = cat.names.firstIndex(of: only) { engine.onlyEpisode = i }   // ONLY_EP=E02
     // Narration intervals from the Mac pipeline run (output/<show>/mac), if present.
     let show = media.lastPathComponent
@@ -134,7 +146,7 @@ case "synctest":
     }
     print("narration intervals:", engine.narration.map(\.count))
     engine.onEvent = { e in
-        if e.kind == "lock" || e.kind == "lost" {
+        if e.kind == "lock" || e.kind == "lost" || e.kind == "advert" {
             print(String(format: "%7.1f s  %@ %@ %@", e.micTime, e.kind, e.episode ?? "", e.position.map { String(format: "%.2f", $0) } ?? ""))
         }
     }

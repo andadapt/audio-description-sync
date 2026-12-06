@@ -50,6 +50,13 @@ struct WatchView: View {
                     }
                 } else {
                     Section {
+                        Toggle("Auto-detect adverts", isOn: $sync.autoAdverts)
+                    } footer: {
+                        Text(sync.autoAdverts
+                             ? "On: when an advert break starts, the narration stops, and it carries on when the programme comes back. A very quiet scene with a noisy room may now and then be taken for an advert."
+                             : "Off: during an advert break, pause, and resume when the programme comes back.")
+                    }
+                    Section {
                         Text(sync.nowShowing)
                             .font(.headline)
                             .accessibilityAddTraits(.isHeader)

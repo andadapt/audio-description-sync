@@ -41,6 +41,17 @@ let FREE_SHIFT_MAX = 2.5      // ...of at most this much         // while confid
 let COAST_NARRATION = 0.25   // coast through a failed check if at least this share of the window is narration
 let COAST_MAX = 10.0         // ...for at most this many seconds in a row
 let COAST_LEVEL = 0.25       // ...and only if the mic level is at least this fraction of its usual level
+// Advert detection (watch-through mode, `detectAdverts`): a free-running check counts as "not the
+// programme" when the sound is busy (at least AD_MIN_PEAKS spectral peaks in TRACK_S, so not a quiet
+// scene), not quiet (mic level at least AD_LEVEL of usual), doesn't match the expected place
+// (correlation under AD_WEAK) and matches nowhere in the catalog (best place under AD_MAX_VOTES
+// votes). AD_CHECKS such checks in a row mean an advert break.
+var AD_MIN_PEAKS = 120, AD_MAX_VOTES = 20, AD_MAX_NEAR = 4, AD_CHECKS = 4, AD_WINDOW_S = 8.0
+var AD_WEAK = 2.0, AD_LEVEL = 0.5
+// Where the described soundtrack is mostly narration (at least AD_NARRATION of the window), a mismatch
+// is expected (the TV has no describer), so the check is left out: AD_NARRATION_RESET = it also
+// restarts the count, else it's just skipped.
+var AD_NARRATION = 0.25, AD_NARRATION_RESET = true
 
 /// Fingerprints of a season, plus the reference audio (16 kHz Int16) for fine verification.
 final class FingerprintCatalog: @unchecked Sendable {
@@ -218,6 +229,30 @@ final class FingerprintCatalog: @unchecked Sendable {
         p.audio = try get(Int16.self); p.H = try get(UInt32.self); p.T = try get(Int32.self)
         guard p.T.count == p.H.count else { throw CocoaError(.fileReadCorruptFile) }
         return p
+    }
+
+    /// Advert evidence for a snippet: how much distinct sound it has (spectral peaks); votes at the
+    /// expected place (`ep`, reference time of the snippet's first sample, +-3 frames); and the best
+    /// and second-best places anywhere. Programme audio, even under narration or across a room, lines
+    /// up at the expected place; other sound only gets chance votes, spread evenly.
+    func probe(_ q: [Float], only: Int? = nil, ep: Int, at time: Double) -> (peaks: Int, near: Int, best: Int, second: Int) {
+        let (S, frames, bins) = spectrogram(q)
+        let pk = peaks(S, frames, bins)
+        var votes: [Int64: Int] = [:]
+        for (h, t) in hashes(pk) {
+            var i = lowerBound(h)
+            while i < H.count && H[i] == h {
+                if only == nil || Int(E[i]) == only! { votes[Int64(E[i]) * 1_000_000 + Int64(T[i] - t) + 500_000, default: 0] += 1 }
+                i += 1
+            }
+        }
+        let expected = Int64(ep) * 1_000_000 + Int64((time * SR / Double(HOP)).rounded()) + 500_000
+        let near = (-3...3).reduce(0) { $0 + (votes[expected + Int64($1)] ?? 0) }
+        var best: (k: Int64, n: Int) = (0, 0)
+        for (k, n) in votes { let s = n + (votes[k - 1] ?? 0) + (votes[k + 1] ?? 0); if s > best.n { best = (k, s) } }
+        var second = 0
+        for (k, n) in votes where abs(k - best.k) > 40 { second = max(second, n + (votes[k - 1] ?? 0) + (votes[k + 1] ?? 0)) }
+        return (pk.count, near, best.n, second)
     }
 
     private func lowerBound(_ h: UInt32) -> Int {
@@ -410,6 +445,16 @@ final class SyncEngine {
     private var catalogConfOfLastFreeCheck: Double?
     private var hint: (ep: Int, time: Double)?    // where the programme was when paused (reference s)
     private var micLevel: Double?             // typical mic RMS during passed checks
+    /// Watch-through mode: notice advert breaks (busy sound that matches nothing), stop following and
+    /// wait for the programme to come back near where it stopped. Off: the viewer pauses and re-syncs.
+    var detectAdverts = false
+    private var adChecks = 0                  // "not the programme" free checks in a row
+    private var adFrom: (ep: Int, time: Double)?   // reference time where the first of them began
+    /// In an advert break (detected), waiting for the programme to come back.
+    private(set) var inAdvert = false
+    private var beforeAdvert: (ep: Int, start: Double)?   // the lock when the advert was detected
+    /// Mac CLI: each free check's advert evidence (mic time, correlation, peaks, votes, level ratio).
+    var adDebug: ((Double, Double, Double, (peaks: Int, near: Int, best: Int, second: Int)) -> Void)?
 
     init(catalog: FingerprintCatalog) { self.catalog = catalog }
 
@@ -432,7 +477,8 @@ final class SyncEngine {
 
     /// True while following and both the last check and the recent check passed (safe to play narration).
     var confident: Bool {
-        locked != nil && (freeRunning || (failures == 0 && recentOK && (settleSeconds == nil || distinctConfirmed)))
+        locked != nil && adChecks < 2
+            && (freeRunning || (failures == 0 && recentOK && (settleSeconds == nil || distinctConfirmed)))
     }
 
     /// Following in watch-through mode (settled after a lock).
@@ -445,7 +491,7 @@ final class SyncEngine {
     func pause() {
         guard !paused else { return }
         if let L = locked { hint = (L.ep, L.start + Double(heard) / SR) }
-        paused = true
+        paused = true; inAdvert = false; adChecks = 0; adFrom = nil
         locked = nil; lockedAt = nil; failures = 0; recentOK = false; coastSince = nil; candidates.removeAll(); distinctConfirmed = false; challenger = nil
         log("paused", lastWall, heard, ep: hint?.ep, pos: hint?.time)
     }
@@ -466,7 +512,7 @@ final class SyncEngine {
     /// paused, so one good lookup there is enough), or a fresh search after an ad, skip or new episode.
     func resync(nearLast: Bool) {
         if !nearLast { hint = nil } else if !paused, let L = locked { hint = (L.ep, L.start + Double(heard) / SR) }
-        paused = false
+        paused = false; inAdvert = false; adChecks = 0; adFrom = nil
         locked = nil; lockedAt = nil; failures = 0; recentOK = false; coastSince = nil; candidates.removeAll(); distinctConfirmed = false; challenger = nil
         buf.removeAll(); bufStart = heard            // only audio from now on
         nextStep = heard + Int(LOOKUP_S * SR)
@@ -532,7 +578,9 @@ final class SyncEngine {
                 if abs(t - predicted) <= FREE_NUDGE_MAX && conf >= TRACK_SURE { locked = (L.ep, t - (now - TRACK_S)) }
                 catalogConfOfLastFreeCheck = conf
                 failures = 0; recentOK = true
+                if detectAdverts && conf >= AD_WEAK { micLevel = micLevel.map { 0.9 * $0 + 0.1 * rms(w) } ?? rms(w) }
                 log("track", wall, end, ep: L.ep, pos: locked!.start + now, verify: conf)
+                if detectAdverts && advertCheck(w, conf: conf, ep: L.ep, windowStart: predicted, wall: wall, end: end) { return }
             }
             // Every FREE_LOOKUP_EVERY s, look the audio up. Two distinctive lookups in a row that agree
             // on somewhere else mean the identification was wrong (or the viewer moved): switch.
@@ -596,6 +644,35 @@ final class SyncEngine {
         }
     }
 
+    /// One free check's advert evidence. Returns true if an advert break has just been detected (the
+    /// engine has let go and is waiting near where the programme stopped).
+    private func advertCheck(_ w: [Float], conf: Double, ep: Int, windowStart: Double, wall: Double, end: Int) -> Bool {
+        let level = micLevel.map { rms(w) / max(1e-9, $0) } ?? 1
+        var notProgramme = false
+        let lw = window(endingAt: end, seconds: AD_WINDOW_S) ?? w
+        let lstart = windowStart + TRACK_S - Double(lw.count) / SR
+        let p = catalog.probe(lw, only: onlyEpisode, ep: ep, at: lstart)
+        adDebug?(Double(end) / SR, conf, level, p)
+        if conf < AD_WEAK && level >= AD_LEVEL {
+            notProgramme = p.peaks >= AD_MIN_PEAKS && p.near <= AD_MAX_NEAR && p.best <= AD_MAX_VOTES
+        }
+        if notProgramme && narrationShare(ep, lstart, lstart + Double(lw.count) / SR) >= AD_NARRATION {
+            if AD_NARRATION_RESET { adChecks = 0; adFrom = nil }
+            return false
+        }
+        guard notProgramme else { adChecks = 0; adFrom = nil; return false }
+        if adChecks == 0 { adFrom = (ep, windowStart) }
+        adChecks += 1
+        guard adChecks >= AD_CHECKS, let from = adFrom else { return false }
+        // Advert break: stop following; look for the programme near where it stopped (Prime carries
+        // on from there), as after a pause. Narration stops because nothing is locked.
+        hint = from; beforeAdvert = locked
+        inAdvert = true; adChecks = 0; adFrom = nil
+        locked = nil; lockedAt = nil; failures = 0; recentOK = false; coastSince = nil; candidates.removeAll(); distinctConfirmed = false; challenger = nil
+        log("advert", wall, end, ep: from.ep, pos: from.time)
+        return true
+    }
+
     private func lookup(wall: Double, end: Int) {
         let now = Double(end) / SR
         var found: (FingerprintCatalog.Match, Double)?
@@ -634,6 +711,9 @@ final class SyncEngine {
         var agrees = candidates.contains { $0.ep == m.episode && abs($0.start - start) < 0.1 }
         // Resuming after a pause: one good lookup close to where we paused is enough.
         if let h = hint, h.ep == m.episode, (m.time + secs) - h.time > -30, (m.time + secs) - h.time < 60 { agrees = true }
+        // Waiting after a detected advert: a lookup on the old timeline means it was the programme all
+        // along (a hard scene, not an advert), so take it straight back.
+        if inAdvert, let b = beforeAdvert, b.ep == m.episode, abs(b.start - start) < 0.5 { agrees = true }
         candidates.append((m.episode, start, end))
         // Confirm against the most recent audio, so a long window can't lock onto programme
         // that has already stopped (a pause or an ad break inside the window).
@@ -656,6 +736,8 @@ final class SyncEngine {
             if failures < 2, let L = locked, L.ep == m.episode, abs(L.start - start) < NEAR_JUMP_S { return }
             locked = (m.episode, start); failures = 0; recentOK = true; coastSince = nil
             lockedAt = now; hint = nil; distinctConfirmed = m.distinctive; challenger = nil
+            // Back from an advert break: it's the same place, so trust it as after a resume.
+            if inAdvert { inAdvert = false; distinctConfirmed = true }
             log("lock", wall, end, ep: m.episode, pos: m.time + secs, votes: m.votes, verify: m.verify)
         }
     }

@@ -23,6 +23,16 @@ final class SyncController {
     var adjustmentMs = UserDefaults.standard.integer(forKey: "sync.adjustMs") {
         didSet { UserDefaults.standard.set(adjustmentMs, forKey: "sync.adjustMs"); player?.adjustment = Double(adjustmentMs) / 1000 }
     }
+    /// Watch tab switch "Auto-detect adverts": on, the engine notices an advert break (busy sound that
+    /// matches nothing), stops the narration and finds its place when the programme comes back.
+    /// Off: the viewer pauses and re-syncs (the behaviour before 2026-12-06).
+    var autoAdverts = UserDefaults.standard.bool(forKey: "sync.autoAdverts") {
+        didSet {
+            UserDefaults.standard.set(autoAdverts, forKey: "sync.autoAdverts")
+            if let engine { let on = autoAdverts; work.async { engine.detectAdverts = on } }
+        }
+    }
+    private var inAdvertBreak = false
     private var player: NarrationPlayer?
     private var anchor: (episode: String, ref: Double, wall: Double, confident: Bool)?
     private var plays: [SyncEvent] = []
@@ -166,6 +176,7 @@ final class SyncController {
         guard let catalog else { return }
         let engine = SyncEngine(catalog: catalog)
         engine.settleSeconds = SETTLE_S     // find it, then go with the show; the viewer pauses or re-syncs
+        engine.detectAdverts = autoAdverts
         engine.onlyEpisode = chosenEpisode.flatMap { catalog.names.firstIndex(of: $0) }
         // Where the describer talks (from the phone's own pipeline runs, else the bundled copies), so
         // tracking can coast through narration the TV doesn't have.
@@ -325,7 +336,7 @@ final class SyncController {
         saveTimer?.invalidate(); saveTimer = nil
         saveLog()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
-        phase = .idle; confident = false; episode = nil; position = nil
+        phase = .idle; confident = false; episode = nil; position = nil; inAdvertBreak = false
         status = "Stopped."
         if !quietly { announce(status) }
         lastAnnounced = nil
@@ -378,8 +389,15 @@ final class SyncController {
             if !heardBeeps { heardBeeps = true; announce("Heard the sync beeps.") }
             return
         }
-        if e.kind == "paused" || e.kind == "resync" || e.kind == "gap" { anchor = nil; confident = false; lastAnnounced = nil; return }
+        if e.kind == "paused" || e.kind == "resync" || e.kind == "gap" { anchor = nil; confident = false; lastAnnounced = nil; inAdvertBreak = false; return }
         if isPaused { return }
+        if e.kind == "advert" {
+            anchor = nil; confident = false; inAdvertBreak = true; lastAnnounced = "advert"
+            episode = nil; position = nil
+            status = "Advert break. Narration will carry on when the programme comes back."
+            announce("Advert break.")
+            return
+        }
         confident = e.confident ?? false
         if let ep = e.episode, let pos = e.position, ["lock", "track", "coast"].contains(e.kind) {
             anchor = (ep, pos, e.wall, confident)
@@ -389,12 +407,17 @@ final class SyncController {
         if let pos = engine.position {
             episode = pos.episode; position = pos.time
             status = (confident ? "Following" : "Checking") + " episode \(Int(pos.episode.dropFirst()) ?? 0) at \(spoken(pos.time))."
+        } else if inAdvertBreak {
+            return              // keep "Advert break." until the programme is back
         } else {
             episode = nil; position = nil
             status = "Listening for the programme…"
         }
         let key = engine.locked == nil ? "searching" : "locked \(engine.position?.episode ?? "")"
-        if e.kind == "lock" || e.kind == "lost", key != lastAnnounced {
+        if e.kind == "lock" && inAdvertBreak {
+            inAdvertBreak = false; lastAnnounced = key
+            announce("Programme's back.")
+        } else if e.kind == "lock" || e.kind == "lost", key != lastAnnounced {
             lastAnnounced = key
             announce(e.kind == "lock" ? "Found it. \(status)" : "Lost the programme. Listening again.")
         }

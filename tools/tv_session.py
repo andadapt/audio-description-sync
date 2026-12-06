@@ -5,7 +5,7 @@ The session: three sync beeps, then watching, jumps forward and back, a pause, a
 show's audio), an episode switch and a quieter stretch. Ground truth gives, for every part, the
 episode and the AD-track position (video time mapped through work/<show>/timemap).
 
-usage: SHOW=<show> python tools/tv_session.py NAME [--mic SNR_DB] [--ad-show OTHER_SHOW] [--dense] [--part EP:START:DUR[:GAIN]]...
+usage: SHOW=<show> python tools/tv_session.py NAME [--mic SNR_DB] [--ad-show OTHER_SHOW] [--dense] [--part EP:START:DUR[:GAIN] | pause:DUR | ad:START:DUR[:GAIN]]...
 writes output/<show>/sessions/NAME/
   session16.wav   16 kHz mono, for `adlab synctest` (with --mic: band-limited, reverb, noise)
   session44.wav   44.1 kHz mono, clean, to play through the Mac speakers
@@ -86,6 +86,8 @@ if args.part:
         f = spec.split(":")
         if f[0] == "pause":                     # --part pause:DUR (TV paused, silence)
             PLAN.append(("pause", None, 0, float(f[1]), 0))
+        elif f[0] == "ad":                      # --part ad:START:DUR[:GAIN] (another show's audio, from START s)
+            PLAN.append(("ad", None, float(f[1]), float(f[2]), float(f[3]) if len(f) > 3 else 0))
         else:
             PLAN.append(("watch", f[0], float(f[1]), float(f[2]), float(f[3]) if len(f) > 3 else 0))
 
