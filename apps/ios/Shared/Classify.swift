@@ -65,6 +65,19 @@ func isCreditLine(_ text: String) -> Bool {
                options: [.regularExpression, .caseInsensitive]) != nil
 }
 
+/// Apple's model refuses requests for a while when an app asks too often or from the background.
+func isRateLimit(_ error: Error) -> Bool {
+    if case LanguageModelError.rateLimited = error { return true }
+    return "\(error)".localizedCaseInsensitiveContains("rate limit")
+}
+
+/// The language model failed on some lines (anything but a refusal), so an episode's results
+/// shouldn't be saved as finished.
+struct LanguageModelFailure: LocalizedError {
+    let count: Int, sample: String
+    var errorDescription: String? { "Apple Intelligence couldn't label \(count) phrase\(count == 1 ? "" : "s") (\(sample))" }
+}
+
 func languageModelStatus() -> String {
     switch SystemLanguageModel.default.availability {
     case .available: return "available"
@@ -80,10 +93,12 @@ Reply with one line per input line, exactly in the form "<number> narration" or 
 """
 
 func classifyLines(_ lines: [String], batchSize: Int = 12, structured: Bool = false,
-                   progress: (@Sendable (Int) -> Void)? = nil) async -> [ClassifiedLine] {
+                   progress: (@Sendable (Int) -> Void)? = nil,
+                   waiting: (@Sendable (Bool) -> Void)? = nil) async -> [ClassifiedLine] {
     var out: [ClassifiedLine] = []
     let model = SystemLanguageModel(guardrails: .permissiveContentTransformations)
     var start = 0
+    var waits = 0, failures = 0
     while start < lines.count {
         let end = min(lines.count, start + batchSize)
         let prompt = (start..<end).map { "\($0 - start + 1). \(lines[$0])" }.joined(separator: "\n")
@@ -110,8 +125,24 @@ func classifyLines(_ lines: [String], batchSize: Int = 12, structured: Bool = fa
         } catch LanguageModelError.refusal {
             kinds = kinds.map { _ in "refused" }
         } catch {
-            kinds = kinds.map { _ in "error: \(error)" }
+            if Task.isCancelled { kinds = kinds.map { _ in "error: cancelled" } }
+            else if isRateLimit(error) {
+                // Apple rate-limits the model while the app isn't on screen. Wait (2 s, doubling to
+                // 30 s) and ask again, for as long as it takes; never record it as an answer.
+                waiting?(true)
+                try? await Task.sleep(for: .seconds(min(30, 2 << min(waits, 4))))
+                waits += 1
+                continue
+            } else if failures < 2 {
+                failures += 1
+                try? await Task.sleep(for: .seconds(1))
+                continue
+            } else {
+                kinds = kinds.map { _ in "error: \(error)" }
+            }
         }
+        if waits > 0 { waiting?(false) }
+        waits = 0; failures = 0
         for i in start..<end { out.append(ClassifiedLine(index: i, text: lines[i], kind: kinds[i - start])) }
         progress?(end)
         start = end

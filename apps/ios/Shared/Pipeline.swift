@@ -27,9 +27,14 @@ func runEpisodePipeline(audio: URL, srt: String,
     let candidates = frac.indices.filter { frac[$0] < subtitleCandidateThreshold }
     let tC = Date()
     let total = candidates.count
-    let labels = await classifyLines(candidates.map { segs[$0].text }, batchSize: 1) { k in
+    let labels = await classifyLines(candidates.map { segs[$0].text }, batchSize: 1, progress: { k in
         if k % 10 == 0 { progress?("labelling, \(k) of \(total) phrases") }
-    }
+    }, waiting: { w in
+        if w { progress?("waiting for Apple Intelligence. Keep AD Sync open on screen") }
+    })
+    // Never save an episode with failed lines as finished: it would be skipped next time.
+    let failed = labels.filter { $0.kind.hasPrefix("error") }
+    if let f = failed.first { throw LanguageModelFailure(count: failed.count, sample: String(f.kind.dropFirst(7).prefix(80))) }
     let tD = Date()
 
     var kind = [Int: String]()

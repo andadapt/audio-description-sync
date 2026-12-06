@@ -47,7 +47,9 @@ struct EpisodeStatus: Identifiable {
 /// narration); another episode's subtitles 1 to 4%. In between: a different cut or a loose version.
 enum SubtitleFit {
     case good, partial, poor
-    init(_ match: Double) { self = match >= 0.55 ? .good : match >= 0.25 ? .partial : .poor }
+    /// `match` leaves out the narration (never in subtitles). Right subtitles scored 0.53 to 0.96 on
+    /// South Park, Bob's Burgers and The Rings of Power (2026-12-06); another episode's, about 0.02.
+    init(_ match: Double) { self = match >= 0.5 ? .good : match >= 0.25 ? .partial : .poor }
     var words: String {
         switch self {
         case .good: return "Good match."
@@ -361,10 +363,16 @@ final class Library {
     }
 
     /// Of the words heard, the share the subtitles account for (each phrase weighted by its words).
+    /// Word-weighted share of what was said that the subtitles account for, leaving out the narration
+    /// (from the voice step when it has run, else the language model), so a show with a lot of
+    /// description doesn't look like it has the wrong subtitles.
     nonisolated static func subtitleMatch(pipeline: URL) -> Double? {
-        guard let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: pipeline))) as? [[String: Any]] else { return nil }
+        let voice = URL(fileURLWithPath: pipeline.path.replacingOccurrences(of: "_pipeline.json", with: "_voice.json"))
+        let voiceRows = upToDate(voice, inputs: [pipeline])
+            ? (try? JSONSerialization.jsonObject(with: Data(contentsOf: voice))) as? [[String: Any]] : nil
+        guard let rows = voiceRows ?? (try? JSONSerialization.jsonObject(with: Data(contentsOf: pipeline))) as? [[String: Any]] else { return nil }
         var all = 0.0, hit = 0.0
-        for r in rows {
+        for r in rows where r["narration"] as? Bool != true {
             let n = Double(((r["text"] as? String) ?? "").split(whereSeparator: \.isWhitespace).count)
             all += n; hit += n * ((r["subtitleMatch"] as? Double) ?? 0)
         }
@@ -514,8 +522,10 @@ final class Library {
                 let ep = f.deletingPathExtension().lastPathComponent
                 let srtURL = subs.appendingPathComponent("\(ep).srt")
                 let out = results.appendingPathComponent("\(ep)_pipeline.json")
+                // Saved results with failed language-model lines (from before 2026-12-06) are redone.
                 if Self.upToDate(out, inputs: [f, srtURL]),
-                   let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: out))) as? [[String: Any]] {
+                   let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: out))) as? [[String: Any]],
+                   !rows.contains(where: { ($0["modelLabel"] as? String)?.hasPrefix("error") == true }) {
                     inputs.append(VoiceEpisodeInput(name: ep, audio: f, phrases: rows.compactMap(PipelinePhrase.init)))
                     continue
                 }
