@@ -127,7 +127,14 @@ func runVoiceStage(_ eps: [VoiceEpisodeInput], tmp: URL,
         }
         clipSeconds += Date().timeIntervalSince(c0)
 
-        // Balance the classes: keep an evenly spread subset of "other" clips (deterministic).
+        // Cap the narrator clips (training memory grows with the clip count; long, heavily described
+        // seasons need many more than training needs), then balance the classes: evenly spread
+        // subsets, deterministic.
+        if data["narrator"]!.count > maxNarratorClips {
+            let all = data["narrator"]!.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            let step = Double(all.count) / Double(maxNarratorClips)
+            data["narrator"] = (0..<maxNarratorClips).map { all[Int(Double($0) * step)] }
+        }
         let maxOther = max(1, otherPerNarrator * data["narrator"]!.count)
         if data["other"]!.count > maxOther {
             let all = data["other"]!.sorted { $0.lastPathComponent < $1.lastPathComponent }

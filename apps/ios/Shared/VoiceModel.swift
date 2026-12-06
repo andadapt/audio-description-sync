@@ -61,6 +61,9 @@ extension PipelinePhrase {
 
 /// At most this many "other" training clips per narrator clip (keeps the classes balanced).
 let otherPerNarrator = 3
+/// At most this many narrator clips (so at most 4x this in all). Bob's Burgers' 22 episodes trained
+/// on 2,872 clips on the phone; the two test seasons use 315 and 429, so they are unaffected.
+let maxNarratorClips = 600
 
 let voiceVeto = 0.2         // drop flagged phrases that score below this (if also unclear)
 let voiceRescue = 0.7       // add unflagged phrases above this that aren't in the subtitles (if clear)
@@ -132,8 +135,11 @@ func decodeVoiceIsolated(_ audio: URL, tmp: URL) throws -> [Float] {
     let seconds = Double(f.length) / f.processingFormat.sampleRate
     let iso = tmp.appendingPathComponent(UUID().uuidString + ".caf")
     defer { try? FileManager.default.removeItem(at: iso) }
+    // In 60 s pieces: isolateNarration reads each clip whole (several full-rate copies), which for a
+    // whole hour-long episode closed the app on the phone. Each piece warms up on the second before it.
+    let pieces = stride(from: 0.0, to: seconds, by: 60.0).map { NarrationClip(episode: "", start: $0, end: min(seconds, $0 + 60)) }
     do {
-        try isolateNarration(source: audio, clips: [NarrationClip(episode: "", start: 0, end: seconds)], to: iso, preRoll: 0)
+        try isolateNarration(source: audio, clips: pieces, to: iso)
     } catch {
         return try decode(audio)
     }
