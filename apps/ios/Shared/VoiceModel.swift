@@ -68,7 +68,11 @@ let maxNarratorClips = 600
 let voiceVeto = 0.2         // drop flagged phrases that score below this (if also unclear)
 let voiceRescue = 0.7       // add unflagged phrases above this that aren't in the subtitles (if clear)
 let clearConfidence = 0.8   // recogniser confidence that counts as "heard clearly"
-let shortLineVoice = 0.5    // flagged lines of 1 or 2 words need at least this voice score
+/// Flagged lines of 1 or 2 words need at least this voice score. Settings > Advanced > "Keep short
+/// narration lines" (on by default) uses 0.3: on The Rings of Power, 0.5 dropped narration such as
+/// "Arondeer winces." and "Looking on." (Tuning, 2026-12-06); off uses the stricter 0.5.
+let shortLinesKey = "narration.keepShortLines"
+var shortLineVoice: Double { (UserDefaults.standard.object(forKey: shortLinesKey) as? Bool ?? true) ? 0.3 : 0.5 }
 
 /// Mean recogniser confidence of a transcript phrase's words.
 func meanConfidence(_ s: TranscriptSegment) -> Double? {
@@ -253,4 +257,20 @@ struct VoiceTrainingError: LocalizedError {
     var errorDescription: String? {
         "there are no subtitles to learn the describer's voice from, and no credits read by the describer were found. Add subtitles for at least one episode"
     }
+}
+
+/// Decide again from saved voice results (*_voice.json rows), with the current settings, without
+/// training or scoring again. Returns the rows and how many decisions changed.
+func redecideVoiceRows(_ rows: [[String: Any]]) -> (rows: [[String: Any]], changed: Int) {
+    let hasSubtitles = rows.contains { ($0["subtitleMatch"] as? Double ?? 0) > 0 }
+    var out = rows, changed = 0
+    for i in out.indices {
+        var d = out[i]
+        d["narration"] = d["narrationBefore"]
+        guard let p = PipelinePhrase(d), let v = d["voice"] as? Double else { continue }
+        let final = hasSubtitles ? narrationWithVoice(p, voice: v) : narrationWithoutSubtitles(p, voice: v)
+        if final != (out[i]["narration"] as? Bool) { changed += 1 }
+        out[i]["narration"] = final
+    }
+    return (out, changed)
 }

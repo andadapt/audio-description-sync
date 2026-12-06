@@ -84,6 +84,9 @@ final class Library {
             for id in stopped {
                 if let t = titles.first(where: { $0.id == id }) { await process(t) }
             }
+            // Titles found with other narration settings (or before a setting existed) follow the
+            // current ones; nothing is rewritten when no decision changes.
+            await applyNarrationSettings()
             for t in titles where t.stage == .ready {
                 let files = audioFiles(t), dirs = narrationDirs(t), key = cacheKey(t)
                 let prepared = await Task.detached(priority: .utility) {
@@ -428,6 +431,30 @@ final class Library {
     /// of preparing need them added).
     func isWatchPrepared(_ t: LibraryTitle) -> Bool {
         t.stage == .ready && WatchPrep.isPrepared(files: audioFiles(t), narrationDirs: narrationDirs(t), key: cacheKey(t))
+    }
+
+    /// After a narration setting changes: decide each ready title's lines again from its saved voice
+    /// results, and clean up the narration again where lines changed. Waits for other work first.
+    func applyNarrationSettings() async {
+        for t in titles where t.stage == .ready {
+            let results = folder(t).appendingPathComponent("results")
+            let files = audioFiles(t)
+            let changed = await Task.detached(priority: .userInitiated) { () -> Int in
+                var n = 0
+                for f in files {
+                    let url = results.appendingPathComponent("\(f.deletingPathExtension().lastPathComponent)_voice.json")
+                    guard let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [[String: Any]] else { continue }
+                    let r = redecideVoiceRows(rows)
+                    guard r.changed > 0 else { continue }
+                    try? JSONSerialization.data(withJSONObject: r.rows, options: [.prettyPrinted]).write(to: url, options: .atomic)
+                    n += r.changed
+                }
+                return n
+            }.value
+            guard changed > 0 else { continue }
+            while processingID != nil { try? await Task.sleep(for: .seconds(2)) }
+            if let current = titles.first(where: { $0.id == t.id }) { await prepareForWatching(current, quietly: true) }
+        }
     }
 
     /// Add the fingerprints and cleaned narration to a title whose narration is already found.
