@@ -84,9 +84,9 @@ final class Library {
             for id in stopped {
                 if let t = titles.first(where: { $0.id == id }) { await process(t) }
             }
-            // Titles found with other narration settings (or before a setting existed) follow the
-            // current ones; nothing is rewritten when no decision changes.
-            await applyNarrationSettings()
+            // Titles decided with older rules follow the current ones; nothing is rewritten when no
+            // decision changes.
+            await applyNarrationRules()
             for t in titles where t.stage == .ready {
                 let files = audioFiles(t), dirs = narrationDirs(t), key = cacheKey(t)
                 let prepared = await Task.detached(priority: .utility) {
@@ -444,9 +444,9 @@ final class Library {
         t.stage == .ready && WatchPrep.isPrepared(files: audioFiles(t), narrationDirs: narrationDirs(t), key: cacheKey(t))
     }
 
-    /// After a narration setting changes: decide each ready title's lines again from its saved voice
-    /// results, and clean up the narration again where lines changed. Waits for other work first.
-    func applyNarrationSettings() async {
+    /// When the decision rules change in a new version: decide each ready title's lines again from its
+    /// saved voice results, and clean up the narration again where lines changed. Waits for other work.
+    func applyNarrationRules() async {
         for t in titles where t.stage == .ready {
             let results = folder(t).appendingPathComponent("results")
             let files = audioFiles(t)

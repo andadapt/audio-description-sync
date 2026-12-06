@@ -53,6 +53,25 @@ extension PipelinePhrase {
     /// Describers don't ask questions, exclaim or trail off. Hand-checking (batch b1) found
     /// most false narration ends this way ("Ah!", "What?", "I am not..."). Across both shows,
     /// against the agreed answer keys: precision +0.6 to +1.2 points, recall -0.7 to 0.
+    /// A one- or two-word line that reads like audio description: someone doing something in the
+    /// present tense ("Zeke misses.", "She smirks."), a place or person ("At school.", "With Louise."),
+    /// a time ("Next day.") or an ongoing action ("Looking on.").
+    var readsLikeDescription: Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = t.split(separator: " ")
+        if words.count == 2, t.range(of: #"^(he|she|they|it|one|someone|everyone|[A-Z][a-z'’\-]+) [a-z]+s[.,]?$"#, options: .regularExpression) != nil {
+            let verb = words[1].lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".,"))
+            let notVerbs: Set<String> = ["is", "was", "has", "does", "his", "hers", "its", "this", "yes", "us", "bus", "boss", "miss",
+                                         "less", "plus", "thus", "dress", "guess", "chess", "glass", "kiss", "press", "business",
+                                         "princess", "mess", "gas", "series", "news"]
+            if !notVerbs.contains(verb) { return true }
+        }
+        let patterns = [#"^(at|with|to|into|inside|outside|in|on|back at|back in|near|under|behind) (the )?[a-z'’]+[.,]?$"#,
+                        #"^(next day|present day|later|meanwhile|that night|morning|night|days later|years later)[.,]?$"#,
+                        #"^[a-z]+ing (on|away|off|back|out|in|up|down|around|over)[.,]?$"#]
+        return patterns.contains { t.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil }
+    }
+
     var soundsLikeDialogue: Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.hasSuffix("?") || t.hasSuffix("!") || t.hasSuffix("...") || t.hasSuffix("…")
@@ -68,11 +87,12 @@ let maxNarratorClips = 600
 let voiceVeto = 0.2         // drop flagged phrases that score below this (if also unclear)
 let voiceRescue = 0.7       // add unflagged phrases above this that aren't in the subtitles (if clear)
 let clearConfidence = 0.8   // recogniser confidence that counts as "heard clearly"
-/// Flagged lines of 1 or 2 words need at least this voice score. Settings > Advanced > "Keep short
-/// narration lines" (on by default) uses 0.3: on The Rings of Power, 0.5 dropped narration such as
-/// "Arondeer winces." and "Looking on." (Tuning, 2026-12-06); off uses the stricter 0.5.
-let shortLinesKey = "narration.keepShortLines"
-var shortLineVoice: Double { (UserDefaults.standard.object(forKey: shortLinesKey) as? Bool ?? true) ? 0.3 : 0.5 }
+/// Flagged lines of 1 or 2 words need at least this voice score ("Lisa.", "Captain."), unless they
+/// read like a description ("Zeke misses.", "At school."), which need only `describedShortLineVoice`.
+/// Mac test on 249 known short lines (2026-12-06): keeps 37 of 43 narration lines with the same 3
+/// mistakes as before; a flat 0.3 bar kept 37 with 4, and played bare words like "Captain.".
+let shortLineVoice = 0.5
+let describedShortLineVoice = 0.2
 
 /// Mean recogniser confidence of a transcript phrase's words.
 func meanConfidence(_ s: TranscriptSegment) -> Double? {
@@ -201,8 +221,9 @@ func narrationWithVoice(_ p: PipelinePhrase, voice: Double) -> Bool {
     if p.soundsLikeDialogue { return false }
     if p.narration {
         if p.isSceneHeader { return true }
-        // One- or two-word lines ("Lisa.", "Oh crap.") must sound like the narrator.
-        if p.text.split(separator: " ").count <= 2 && voice < shortLineVoice { return false }
+        // One- or two-word lines ("Lisa.", "Oh crap.") must sound like the narrator, less so if they
+        // read like a description ("Zeke misses.").
+        if p.text.split(separator: " ").count <= 2 && voice < (p.readsLikeDescription ? describedShortLineVoice : shortLineVoice) { return false }
         return voice >= voiceVeto || p.clear == true
     }
     return voice > voiceRescue && p.subtitleMatch < rescueSubtitleLimit && p.clear != false

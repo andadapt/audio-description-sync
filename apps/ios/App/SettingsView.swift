@@ -6,8 +6,6 @@ struct SettingsView: View {
     @Environment(LabelStore.self) private var store
     @Environment(AudioVault.self) private var vault
     @Environment(SyncController.self) private var syncController
-    @Environment(Library.self) private var library
-    @AppStorage(shortLinesKey) private var keepShortLines = true
     @AppStorage(Developer.key) private var developer = false
     @AppStorage("subs.auto") private var autoSubtitles = true
     @AppStorage("subs.remaining") private var subsRemaining = -1
@@ -58,13 +56,6 @@ struct SettingsView: View {
                     .accessibilityValue(timingText(sync.adjustmentMs))
                 } header: { Text("Narration") } footer: {
                     Text("If the narration sounds early or late against the TV, move it in 20 millisecond steps.")
-                }
-
-                Section {
-                    Toggle("Keep short narration lines", isOn: $keepShortLines)
-                        .onChange(of: keepShortLines) { Task { await library.applyNarrationSettings() } }
-                } header: { Text("Advanced") } footer: {
-                    Text("On: lines of one or two words, like “She smiles.”, are played when they sound like the describer, even if the app isn't sure. A few short character lines may be played too. Off: stricter, and some short narration is missed. Changing this updates your titles; it can take a few minutes.")
                 }
 
                 Section {
