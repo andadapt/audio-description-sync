@@ -76,16 +76,20 @@ func runVoiceStage(_ eps: [VoiceEpisodeInput], tmp: URL,
     defer { try? FileManager.default.removeItem(at: tmp) }
 
     // Each episode is decoded once, with everything but voices removed, so the model learns the
-    // describer's voice rather than the music and effects under it. The samples are kept for scoring
-    // (about 85 MB per 22 min episode at 16 kHz).
-    var audio: [[Float]] = []
+    // describer's voice rather than the music and effects under it. The samples (about 85 MB per
+    // 22 min episode at 16 kHz) go to a temporary file and are read back one episode at a time:
+    // a 22-episode season held in memory (1.9 GB) plus training closed the app on the phone.
+    var audio: [URL] = []
     var decodeSeconds = 0.0
     for (n, e) in eps.enumerated() {
         progress?("episode \(n + 1) of \(eps.count): isolating voices")
         let a = Date()
-        let samples = try await Task.detached(priority: .userInitiated) { try decodeVoiceIsolated(e.audio, tmp: tmp) }.value
+        let file = tmp.appendingPathComponent("audio\(n).f32")
+        try await Task.detached(priority: .userInitiated) {
+            try saveSamples(try decodeVoiceIsolated(e.audio, tmp: tmp), to: file)
+        }.value
         decodeSeconds += Date().timeIntervalSince(a)
-        audio.append(samples)
+        audio.append(file)
     }
 
     // With enough subtitles, they say which lines are characters. Without, start from the credit lines.
@@ -110,9 +114,9 @@ func runVoiceStage(_ eps: [VoiceEpisodeInput], tmp: URL,
                 let l = seeded ? p.seededLabel(previous: previous.isEmpty ? nil : previous[n][k]) : p.trainingLabel
                 return l.map { (p, $0) }
             }
-            let samples = audio[n]
+            let file = audio[n]
             let clips = try await Task.detached(priority: .userInitiated) {
-                try writeTrainingClips(samples: samples, labelled: labelled, episode: e.name, dir: clipDir)
+                try writeTrainingClips(samples: try loadSamples(file), labelled: labelled, episode: e.name, dir: clipDir)
             }.value
             for (k, v) in clips { data[k, default: []] += v }
         }
@@ -139,8 +143,8 @@ func runVoiceStage(_ eps: [VoiceEpisodeInput], tmp: URL,
             progress?(rounds == 0 ? "episode \(n + 1) of \(eps.count): scoring voices"
                                   : "round \(round + 1) of \(rounds + 1): scoring episode \(n + 1)")
             let tS = Date()
-            let samples = audio[n]
-            let windows = try await Task.detached(priority: .userInitiated) { try scoreVoiceWindows(model: model, samples: samples) }.value
+            let file = audio[n]
+            let windows = try await Task.detached(priority: .userInitiated) { try scoreVoiceWindows(model: model, samples: try loadSamples(file)) }.value
             scoreSeconds[n] += Date().timeIntervalSince(tS)
             windowCounts[n] = windows.count
             scores.append(phraseVoiceScores(windows, e.phrases))

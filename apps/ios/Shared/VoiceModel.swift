@@ -116,6 +116,15 @@ func trainVoiceModel(_ data: [String: [URL]]) throws -> MLModel {
     return try MLSoundClassifier(trainingData: .filesByLabel(data), parameters: params).model
 }
 
+/// 16 kHz samples to and from a temporary raw file (native Float32).
+func saveSamples(_ samples: [Float], to url: URL) throws {
+    try samples.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: url)
+}
+func loadSamples(_ url: URL) throws -> [Float] {
+    let d = try Data(contentsOf: url, options: .alwaysMapped)
+    return d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+}
+
 /// Decode an episode with everything but voices removed (Apple's sound isolation, the same unit
 /// used for playback), as 16 kHz mono. Falls back to the plain mix if isolation isn't available.
 func decodeVoiceIsolated(_ audio: URL, tmp: URL) throws -> [Float] {
