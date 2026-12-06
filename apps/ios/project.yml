@@ -14,10 +14,6 @@ targets:
       # are downloaded in the app (Library tab); nothing is built in.
       - path: LocalResources
         buildPhase: resources
-      # Hand-check clips for the Tuning tab, one folder per batch (make label-clips BATCH=b1).
-      - path: LabelClips
-        type: folder
-        buildPhase: resources
     info:
       path: App/Info.plist
       properties:

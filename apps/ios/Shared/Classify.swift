@@ -61,7 +61,7 @@ Good evening, here is the news.
 /// Credit wording that characters almost never say. A phrase with this wording that isn't in
 /// the subtitles is the describer reading the credits, whatever the language model thinks.
 func isCreditLine(_ text: String) -> Bool {
-    text.range(of: #"\b(directed by|written by|produced by|created by|developed by|music by|story by|edited by|casting by|teleplay by|screenplay by|executive producers?|co-executive producers?|associate producers?|supervising producers?|director of photography|animation directors?|starring|in association with)\b"#,
+    text.range(of: #"\b(directed by|written by|produced by|created by|developed by|music by|story by|edited by|casting by|teleplay by|screenplay by|executive producers?|co-executive producers?|associate producers?|supervising producers?|director of photography|animation directors?|starring|in association with|has been described by|audio described by|narrated by)\b"#,
                options: [.regularExpression, .caseInsensitive]) != nil
 }
 

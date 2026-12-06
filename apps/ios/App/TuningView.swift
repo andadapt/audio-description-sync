@@ -1,4 +1,5 @@
-// Tuning tab: hand-check clips. Play a clip, say whose voice is in the middle of it.
+// Tuning tab: hand-check clips from Library titles (Developer tools). Play a clip, say whose voice is
+// in the middle of it. Clips play straight from the episode's audio (see LabelStore for the sample).
 // Built for VoiceOver: each answer saves, is announced, and moves focus to the next
 // clip's Play button. Magic Tap (two-finger double-tap) plays or pauses from anywhere.
 import AVFoundation
@@ -10,15 +11,21 @@ final class ClipPlayer {
     private var endObserver: NSObjectProtocol?
     private(set) var isPlaying = false
     private(set) var hasPlayed = false
-    private var url: URL?
+    private var key: String?
+    private var start = CMTime.zero
 
-    func load(_ newURL: URL?) {
-        guard newURL != url else { return }
+    /// Load part of an audio file: `from` to `to` seconds.
+    func load(_ newURL: URL?, from: Double, to: Double) {
+        let newKey = newURL.map { "\($0.path)#\(from)" }
+        guard newKey != key else { return }
         stop()
-        url = newURL; hasPlayed = false
+        key = newKey; hasPlayed = false
         guard let newURL else { player = nil; return }
         let item = AVPlayerItem(url: newURL)
+        start = CMTime(seconds: from, preferredTimescale: 1000)
+        item.forwardPlaybackEndTime = CMTime(seconds: to, preferredTimescale: 1000)
         player = AVPlayer(playerItem: item)
+        player?.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
                                                              object: item, queue: .main) { [weak self] _ in
@@ -29,13 +36,15 @@ final class ClipPlayer {
     func toggle() {
         guard let player else { return }
         if isPlaying { player.pause(); isPlaying = false; return }
-        if let item = player.currentItem, item.currentTime() >= item.duration { player.seek(to: .zero) }
+        if let item = player.currentItem, item.currentTime() >= item.forwardPlaybackEndTime - CMTime(value: 1, timescale: 20) {
+            player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
         try? AVAudioSession.sharedInstance().setActive(true)
         player.play(); isPlaying = true; hasPlayed = true
     }
 
     func replayFromStart() {
-        player?.seek(to: .zero)
+        player?.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
         if !isPlaying { toggle() }
     }
 
@@ -44,6 +53,7 @@ final class ClipPlayer {
 
 struct TuningView: View {
     @Environment(LabelStore.self) private var store
+    @Environment(Library.self) private var library
     @AppStorage("tuning.show") private var showFilter = "all"
     @AppStorage("tuning.skipAnswered") private var skipAnswered = true
     @AppStorage("tuning.autoplay") private var autoplay = false
@@ -54,7 +64,8 @@ struct TuningView: View {
     @State private var saveError: String?
     @AccessibilityFocusState private var playFocused: Bool
 
-    private var visible: [ClipItem] { store.items.filter { showFilter == "all" || $0.show == showFilter } }
+    // Only clips from the current voice step; older answered clips stay saved for scoring.
+    private var visible: [ClipItem] { store.items.filter { $0.voiceMethod == voiceMethod && (showFilter == "all" || $0.show == showFilter) } }
     private var queue: [ClipItem] { skipAnswered ? visible.filter { !store.isDone($0) } : visible }
     private var current: ClipItem? { visible.first { $0.id == currentID } }
     private var doneCount: Int { visible.filter(store.isDone).count }
@@ -71,11 +82,12 @@ struct TuningView: View {
             .navigationTitle("Tuning")
             .accessibilityAction(.magicTap) { player.toggle() }
         }
-        .onAppear { pickCurrent() }
+        .task { await store.refresh(from: library); pickCurrent() }
         .onChange(of: showFilter) { currentID = nil; pickCurrent() }
         .onChange(of: skipAnswered) { pickCurrent() }
         .onChange(of: currentID) { _, _ in
-            player.load(current.flatMap(store.clipURL))
+            player.load(current.flatMap { store.audioURL($0, library: library) },
+                        from: current?.clipStart ?? 0, to: current?.clipEnd ?? 0)
             note = current.flatMap { store.answers[$0.id]?.note } ?? ""
         }
         .onDisappear { player.stop() }
@@ -93,11 +105,12 @@ struct TuningView: View {
 
     @ViewBuilder private var emptyState: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(store.items.isEmpty ? "No clips yet" : "All clips here are checked")
+            Text(store.isSampling ? "Choosing clips" : (store.items.isEmpty ? "No clips yet" : "All clips here are checked"))
                 .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Text(store.loadProblem ?? (store.items.isEmpty
-                 ? "Clips arrive with a new build of the app."
-                 : "Turn off “Skip clips I've answered” in Settings to go over them again."))
+            Text(store.isSampling ? "Picking clips from your Library."
+                 : (store.items.isEmpty
+                    ? "Clips come from titles whose narration was found with this version of the app. In Manage, choose Find the narration again."
+                    : "Turn off “Skip clips I've answered” in Settings to go over them again."))
                 .foregroundStyle(.secondary)
         }
     }
@@ -108,7 +121,7 @@ struct TuningView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Clip \(pos) of \(visible.count)")
                     .font(.title2.bold())
-                Text("\(item.showName), episode \(Int(item.episode.dropFirst()) ?? 0), at \(spoken(item.start))")
+                Text("\(item.showName), \(item.episode == "FILM" ? "the film" : "episode \(Int(item.episode.dropFirst()) ?? 0)"), at \(spoken(item.start))")
                     .foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .combine)

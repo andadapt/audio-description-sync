@@ -82,13 +82,13 @@ struct SettingsView: View {
                 } header: {
                     Text("Tuning")
                 } footer: {
-                    Text("Leave the recogniser's text off while checking, so it doesn't sway your answer.")
+                    Text("Clips are chosen from each ready title in your Library. Leave the recogniser's text off while checking, so it doesn't sway your answer.")
                 }
 
                 Section("Answers") {
                     LabeledContent("Saved answers", value: "\(store.answers.count) of \(store.items.count) clips")
                     if !store.answers.isEmpty {
-                        ShareLink(item: store.answersURL) { Label("Export answers", systemImage: "square.and.arrow.up") }
+                        ShareLink(items: [store.answersURL, store.itemsURL]) { Label("Export answers", systemImage: "square.and.arrow.up") }
                         Button("Clear all answers", role: .destructive) { confirmClear = true }
                     }
                     if let message { Text(message) }
@@ -105,7 +105,6 @@ struct SettingsView: View {
 
                 Section("About") {
                     LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
-                    if developer { LabeledContent("Clips bundled", value: "\(store.items.count)") }
                 }
             }
             .navigationTitle("Settings")

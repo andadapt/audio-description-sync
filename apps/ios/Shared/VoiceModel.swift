@@ -89,11 +89,10 @@ func writeWAV(_ samples: ArraySlice<Float>, to url: URL) throws {
     }
 }
 
-/// Cut the confident phrases of one episode into dir/narrator and dir/other.
-func writeTrainingClips(samples: [Float], phrases: [PipelinePhrase], episode: String, dir: URL) throws -> [String: [URL]] {
+/// Cut labelled phrases of one episode into dir/narrator and dir/other.
+func writeTrainingClips(samples: [Float], labelled: [(phrase: PipelinePhrase, label: String)], episode: String, dir: URL) throws -> [String: [URL]] {
     var out: [String: [URL]] = ["narrator": [], "other": []]
-    for p in phrases {
-        guard let label = p.trainingLabel else { continue }
+    for (p, label) in labelled {
         var t0 = p.start, t1 = p.end
         if t1 - t0 < 1.0 { let c = (t0 + t1) / 2; t0 = max(0, c - 0.5); t1 = c + 0.5 }   // pad short clips to 1 s
         let a = max(0, Int(t0 * SR)), b = min(samples.count, Int(t1 * SR))
@@ -107,9 +106,29 @@ func writeTrainingClips(samples: [Float], phrases: [PipelinePhrase], episode: St
     return out
 }
 
+/// VGGish features with logistic regression. On voice-isolated audio this beat Create ML's default
+/// features on both test shows (docs/narrator-voice-experiments.md, 2026-12-06).
 func trainVoiceModel(_ data: [String: [URL]]) throws -> MLModel {
-    let params = MLSoundClassifier.ModelParameters(validation: .none, maxIterations: 50, overlapFactor: 0.5)
+    typealias MP = MLSoundClassifier.ModelParameters
+    let params = MP(validation: .none, maxIterations: 50, overlapFactor: 0.5,
+                    algorithm: .transferLearning(featureExtractor: .vggish(revision: 1), classifier: .logisticRegressor),
+                    featureExtractionTimeWindowSize: 0.975)
     return try MLSoundClassifier(trainingData: .filesByLabel(data), parameters: params).model
+}
+
+/// Decode an episode with everything but voices removed (Apple's sound isolation, the same unit
+/// used for playback), as 16 kHz mono. Falls back to the plain mix if isolation isn't available.
+func decodeVoiceIsolated(_ audio: URL, tmp: URL) throws -> [Float] {
+    let f = try AVAudioFile(forReading: audio)
+    let seconds = Double(f.length) / f.processingFormat.sampleRate
+    let iso = tmp.appendingPathComponent(UUID().uuidString + ".caf")
+    defer { try? FileManager.default.removeItem(at: iso) }
+    do {
+        try isolateNarration(source: audio, clips: [NarrationClip(episode: "", start: 0, end: seconds)], to: iso, preRoll: 0)
+    } catch {
+        return try decode(audio)
+    }
+    return try decode(iso)
 }
 
 private final class WindowCollector: NSObject, SNResultsObserving {
@@ -167,5 +186,56 @@ func narrationWithVoice(_ p: PipelinePhrase, voice: Double) -> Bool {
         if p.text.split(separator: " ").count <= 2 && voice < shortLineVoice { return false }
         return voice >= voiceVeto || p.clear == true
     }
-    return voice > voiceRescue && p.subtitleMatch < subtitleCandidateThreshold && p.clear != false
+    return voice > voiceRescue && p.subtitleMatch < rescueSubtitleLimit && p.clear != false
+}
+
+/// Final decision for an episode without subtitles: the language model and the voice must agree.
+func narrationWithoutSubtitles(_ p: PipelinePhrase, voice: Double) -> Bool {
+    p.narration && voice > 0.5 && !p.soundsLikeDialogue
+}
+
+/// A phrase may be added on voice alone if at most this share of it is in the subtitles (a phrase that
+/// mixes a character line and narration). With the VGGish model this found more narration on Bob's
+/// Burgers with no extra wrong words; South Park was unchanged.
+let rescueSubtitleLimit = 0.6
+
+// MARK: Learning the voice without subtitles
+//
+// With no subtitles there are no sure examples of either voice. Start from lines only a describer says
+// (credits, "has been described by …"), then over a few rounds add the language model's narration
+// picks that the last round's model agrees sound like the narrator. Tested on two shows:
+// docs/narrator-voice-experiments.md.
+
+/// Written into every *_voice.json row, so results from this version of the voice step can be told
+/// apart from older ones (the Tuning tab only samples titles with current results).
+let voiceMethod = "isolated-vggish-1"
+
+/// Fewer subtitle-confirmed "other" clips than this across the title: learn the voice from credit lines.
+let minSubtitleOtherClips = 20
+let seedRounds = 3          // cleaning rounds after the first model
+let seedAddVoice = 0.7      // the last round must score a phrase at least this to add it as narrator
+
+extension PipelinePhrase {
+    /// Credit-style wording only a describer says: credits, and the audio description company's line.
+    /// Found at the end of some shows (South Park) and the start of others (Bob's Burgers).
+    var isDescriberLine: Bool {
+        subtitleMatch < subtitleCandidateThreshold && (isCreditLine(text) ||
+            text.range(of: #"\b(described by|audio description|description (by|provided)|narrated by|producers?\b.*,|captioned by)"#,
+                       options: [.regularExpression, .caseInsensitive]) != nil)
+    }
+
+    /// Training label when learning from credit lines. `previous` is the last round's voice score (nil in round 0).
+    func seededLabel(previous: Double?) -> String? {
+        let dur = end - start
+        if isDescriberLine { return "narrator" }
+        if let v = previous, narration, clear == true, dur >= 0.4, v >= seedAddVoice, !soundsLikeDialogue { return "narrator" }
+        if dur >= 1.0, modelLabel == "dialogue", previous.map({ $0 < 0.5 }) ?? true { return "other" }
+        return nil
+    }
+}
+
+struct VoiceTrainingError: LocalizedError {
+    var errorDescription: String? {
+        "there are no subtitles to learn the describer's voice from, and no credits read by the describer were found. Add subtitles for at least one episode"
+    }
 }

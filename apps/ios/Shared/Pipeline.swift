@@ -3,8 +3,9 @@
 //
 // Stage 1, per episode: transcribe the AD mix, split it into sentences, match them against the subtitles, and
 // ask the language model only about phrases the subtitles don't explain.
-// Stage 2, per season: train the narrator voice model on the season's confident phrases,
-// then score every phrase and apply the voice rules (see VoiceModel.swift).
+// Stage 2, per season: train the narrator voice model on the season's confident phrases (or, without
+// subtitles, on the describer's credit lines over a few cleaning rounds), then score every phrase and
+// apply the voice rules (see VoiceModel.swift).
 
 import Foundation
 
@@ -74,60 +75,95 @@ func runVoiceStage(_ eps: [VoiceEpisodeInput], tmp: URL,
     try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tmp) }
 
-    // Each episode is decoded once; the samples are kept for scoring (about 85 MB per 22 min
-    // episode at 16 kHz), instead of writing and re-reading a WAV copy.
-    var data: [String: [URL]] = ["narrator": [], "other": []]
+    // Each episode is decoded once, with everything but voices removed, so the model learns the
+    // describer's voice rather than the music and effects under it. The samples are kept for scoring
+    // (about 85 MB per 22 min episode at 16 kHz).
     var audio: [[Float]] = []
-    var decodeSeconds = 0.0, clipSeconds = 0.0
+    var decodeSeconds = 0.0
     for (n, e) in eps.enumerated() {
-        progress?("episode \(n + 1) of \(eps.count): cutting training clips")
-        let clipDir = tmp.appendingPathComponent("clips")
-        let (dec, cut, clips, samples) = try await Task.detached(priority: .userInitiated) {
-            let a = Date()
-            let samples = try decode(e.audio)
-            let b = Date()
-            let clips = try writeTrainingClips(samples: samples, phrases: e.phrases, episode: e.name, dir: clipDir)
-            return (b.timeIntervalSince(a), Date().timeIntervalSince(b), clips, samples)
-        }.value
-        decodeSeconds += dec; clipSeconds += cut
-        for (k, v) in clips { data[k, default: []] += v }
+        progress?("episode \(n + 1) of \(eps.count): isolating voices")
+        let a = Date()
+        let samples = try await Task.detached(priority: .userInitiated) { try decodeVoiceIsolated(e.audio, tmp: tmp) }.value
+        decodeSeconds += Date().timeIntervalSince(a)
         audio.append(samples)
     }
 
-    // Balance the classes: keep an evenly spread subset of "other" clips (deterministic).
-    let maxOther = max(1, otherPerNarrator * data["narrator"]!.count)
-    if data["other"]!.count > maxOther {
-        let all = data["other"]!.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        let step = Double(all.count) / Double(maxOther)
-        data["other"] = (0..<maxOther).map { all[Int(Double($0) * step)] }
+    // With enough subtitles, they say which lines are characters. Without, start from the credit lines.
+    let subtitleOther = eps.reduce(0) { $0 + $1.phrases.filter { $0.trainingLabel == "other" }.count }
+    let seeded = subtitleOther < minSubtitleOtherClips
+    if seeded && !eps.contains(where: { $0.phrases.contains(where: \.isDescriberLine) }) { throw VoiceTrainingError() }
+    let rounds = seeded ? seedRounds : 0
+
+    var clipSeconds = 0.0, trainSeconds = 0.0, scoreSeconds = [Double](repeating: 0, count: eps.count)
+    var nNarr = 0, nOther = 0
+    var scores: [[Double]] = []
+    var windowCounts = [Int](repeating: 0, count: eps.count)
+    for round in 0...rounds {
+        let clipDir = tmp.appendingPathComponent("clips\(round)")
+        var data: [String: [URL]] = ["narrator": [], "other": []]
+        let previous = scores
+        let c0 = Date()
+        for (n, e) in eps.enumerated() {
+            progress?(round == 0 ? "episode \(n + 1) of \(eps.count): cutting training clips"
+                                 : "round \(round + 1) of \(rounds + 1): cutting clips for episode \(n + 1)")
+            let labelled: [(phrase: PipelinePhrase, label: String)] = e.phrases.enumerated().compactMap { k, p in
+                let l = seeded ? p.seededLabel(previous: previous.isEmpty ? nil : previous[n][k]) : p.trainingLabel
+                return l.map { (p, $0) }
+            }
+            let samples = audio[n]
+            let clips = try await Task.detached(priority: .userInitiated) {
+                try writeTrainingClips(samples: samples, labelled: labelled, episode: e.name, dir: clipDir)
+            }.value
+            for (k, v) in clips { data[k, default: []] += v }
+        }
+        clipSeconds += Date().timeIntervalSince(c0)
+
+        // Balance the classes: keep an evenly spread subset of "other" clips (deterministic).
+        let maxOther = max(1, otherPerNarrator * data["narrator"]!.count)
+        if data["other"]!.count > maxOther {
+            let all = data["other"]!.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            let step = Double(all.count) / Double(maxOther)
+            data["other"] = (0..<maxOther).map { all[Int(Double($0) * step)] }
+        }
+        nNarr = data["narrator"]!.count; nOther = data["other"]!.count
+        progress?(rounds == 0 ? "training the voice model on \(nNarr) narrator and \(nOther) other clips"
+                              : "round \(round + 1) of \(rounds + 1): training on \(nNarr) narrator and \(nOther) other clips")
+        let tTrain = Date()
+        let trainingData = data
+        let model = try await Task.detached(priority: .userInitiated) { try trainVoiceModel(trainingData) }.value
+        trainSeconds += Date().timeIntervalSince(tTrain)
+        try? FileManager.default.removeItem(at: clipDir)
+
+        scores = []
+        for (n, e) in eps.enumerated() {
+            progress?(rounds == 0 ? "episode \(n + 1) of \(eps.count): scoring voices"
+                                  : "round \(round + 1) of \(rounds + 1): scoring episode \(n + 1)")
+            let tS = Date()
+            let samples = audio[n]
+            let windows = try await Task.detached(priority: .userInitiated) { try scoreVoiceWindows(model: model, samples: samples) }.value
+            scoreSeconds[n] += Date().timeIntervalSince(tS)
+            windowCounts[n] = windows.count
+            scores.append(phraseVoiceScores(windows, e.phrases))
+        }
     }
-    let nNarr = data["narrator"]!.count, nOther = data["other"]!.count
-    progress?("training the voice model on \(nNarr) narrator and \(nOther) other clips")
-    let tTrain = Date()
-    let trainingData = data
-    let model = try await Task.detached(priority: .userInitiated) { try trainVoiceModel(trainingData) }.value
-    let trainSeconds = Date().timeIntervalSince(tTrain)
 
     var outs: [VoiceEpisodeOutput] = []
-    for (n, (e, samples)) in zip(eps, audio).enumerated() {
-        progress?("episode \(n + 1) of \(eps.count): scoring voices")
-        let tS = Date()
-        let windows = try await Task.detached(priority: .userInitiated) { try scoreVoiceWindows(model: model, samples: samples) }.value
-        let secs = Date().timeIntervalSince(tS)
-        let scores = phraseVoiceScores(windows, e.phrases)
+    for (n, e) in eps.enumerated() {
+        // An episode none of whose words are in subtitles has none: language model and voice must agree.
+        let hasSubtitles = e.phrases.contains { $0.subtitleMatch > 0 }
         var vetoed = 0, rescued = 0
         var rows: [[String: Any]] = []
-        for (p, v) in zip(e.phrases, scores) {
-            let final = narrationWithVoice(p, voice: v)
+        for (p, v) in zip(e.phrases, scores[n]) {
+            let final = hasSubtitles ? narrationWithVoice(p, voice: v) : narrationWithoutSubtitles(p, voice: v)
             if p.narration && !final { vetoed += 1 }
             if !p.narration && final { rescued += 1 }
             rows.append(["index": p.index, "text": p.text, "start": p.start, "end": p.end,
                          "subtitleMatch": p.subtitleMatch, "modelLabel": p.modelLabel,
                          "narrationBefore": p.narration, "voice": v, "narration": final,
-                         "confidence": p.confidence ?? NSNull()])
+                         "confidence": p.confidence ?? NSNull(), "voiceMethod": voiceMethod])
         }
-        outs.append(VoiceEpisodeOutput(name: e.name, phrases: rows, windows: windows.count,
-                                       scoreSeconds: secs, vetoed: vetoed, rescued: rescued))
+        outs.append(VoiceEpisodeOutput(name: e.name, phrases: rows, windows: windowCounts[n],
+                                       scoreSeconds: scoreSeconds[n], vetoed: vetoed, rescued: rescued))
     }
     return VoiceSeasonResult(episodes: outs, decodeSeconds: decodeSeconds, clipSeconds: clipSeconds,
                              trainSeconds: trainSeconds, narratorClips: nNarr, otherClips: nOther)
