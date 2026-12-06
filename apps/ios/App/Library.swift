@@ -215,18 +215,29 @@ final class Library {
         let t = LibraryTitle(id: "\(item.id)", name: item.name, kind: item.kind, vaultID: item.id, stage: .downloading, message: "Downloading…")
         save(t)
         let zip = folder(t).appendingPathComponent("download.zip")
+        let singleFile: String?
         do {
-            try await vault.download(item, to: zip)
+            singleFile = try await vault.download(item, to: zip)
         } catch {
             update(t.id) { $0.stage = .failed; $0.message = error.localizedDescription }
             try? FileManager.default.removeItem(at: zip)
             return
         }
-        update(t.id) { $0.stage = .unzipping; $0.message = "Unzipping…" }
+        update(t.id) { $0.stage = .unzipping; $0.message = singleFile == nil ? "Unzipping…" : "Saving…" }
         let dir = folder(t)
-        let kind = item.kind
+        let kind = item.kind, name = item.name
         let result = await Task.detached(priority: .userInitiated) { () -> Result<[String], Error> in
-            Result { try Library.unpack(zipURL: zip, into: dir, kind: kind) }
+            Result {
+                guard let ext = singleFile else { return try Library.unpack(zipURL: zip, into: dir, kind: kind) }
+                // One audio file, not a zip (films can come this way): it's the film.
+                let out = dir.appendingPathComponent("audio")
+                try? FileManager.default.removeItem(at: out)
+                try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: zip, to: out.appendingPathComponent("FILM.\(ext)"))
+                try? JSONSerialization.data(withJSONObject: ["FILM": "\(name).\(ext)"], options: [.prettyPrinted])
+                    .write(to: dir.appendingPathComponent("original_names.json"))
+                return ["FILM"]
+            }
         }.value
         try? FileManager.default.removeItem(at: zip)
         switch result {

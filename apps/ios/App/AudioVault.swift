@@ -22,7 +22,7 @@ struct VaultItem: Identifiable, Hashable, Codable {
 }
 
 enum VaultError: Error, LocalizedError {
-    case notSignedIn, dailyLimit, busy, http(Int), notAZip
+    case notSignedIn, dailyLimit, busy, http(Int), notAZip, botCheck
     var errorDescription: String? {
         switch self {
         case .notSignedIn: return "You're not signed in to AudioVault."
@@ -30,6 +30,7 @@ enum VaultError: Error, LocalizedError {
         case .busy: return "Another download is still running."
         case .http(let c): return "AudioVault answered with error \(c)."
         case .notAZip: return "AudioVault didn't send a zip file. You may need to sign in again."
+        case .botCheck: return "AudioVault's robot check stopped the download. In Settings, sign out of AudioVault and sign in again, then try once more."
         }
     }
 }
@@ -90,9 +91,23 @@ final class AudioVault: NSObject {
         let names = (HTTPCookieStorage.shared.cookies ?? []).filter { $0.domain.contains("audiovault") }.map(\.name)
         let d: [String: Any] = ["time": Date().timeIntervalSince1970, "status": (resp as? HTTPURLResponse)?.statusCode ?? 0,
                                 "finalURL": resp.url?.absoluteString ?? "", "hasLoginLink": loginLink,
+                                "pageTitle": Self.pageTitle(html), "botCheck": Self.isBotCheck(html, resp),
                                 "hasLogout": html.contains("logout"), "cookieNames": names, "signedIn": signedIn]
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         if let j = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted]) { try? j.write(to: docs.appendingPathComponent("vault_signin.json")) }
+    }
+
+    /// The page's <title> (no other content), for the diagnostics.
+    nonisolated static func pageTitle(_ lowerHTML: String) -> String {
+        guard let a = lowerHTML.range(of: "<title>"), let b = lowerHTML.range(of: "</title>", range: a.upperBound..<lowerHTML.endIndex) else { return "" }
+        return String(lowerHTML[a.upperBound..<b.lowerBound].prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    /// Cloudflare's "checking you're not a robot" page rather than the site.
+    nonisolated static func isBotCheck(_ lowerHTML: String, _ resp: URLResponse?) -> Bool {
+        if (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "cf-mitigated") != nil { return true }
+        // Not "challenge-platform": Cloudflare adds that script to the site's normal pages too.
+        let title = pageTitle(lowerHTML)
+        return lowerHTML.contains("cf-chl") || title.hasPrefix("just a moment") || lowerHTML.contains("verify you are human")
     }
 
     func signOut() async {
@@ -134,7 +149,10 @@ final class AudioVault: NSObject {
     // MARK: Download
 
     /// Download one item's zip to `dest`. One at a time; counts toward the daily limit.
-    func download(_ item: VaultItem, to dest: URL) async throws {
+    /// Downloads to `dest`. Seasons come as a zip; returns nil then. A single audio file (films may
+    /// come this way) is saved as it is, and its extension is returned ("mp3", "m4a" …).
+    @discardableResult
+    func download(_ item: VaultItem, to dest: URL) async throws -> String? {
         guard downloading == nil else { throw VaultError.busy }
         guard downloadsToday < Self.appLimit else { throw VaultError.dailyLimit }
         guard signedIn else { throw VaultError.notSignedIn }
@@ -151,13 +169,37 @@ final class AudioVault: NSObject {
         guard let h = resp as? HTTPURLResponse else { throw VaultError.http(0) }
         guard h.statusCode == 200 else { throw VaultError.http(h.statusCode) }
         // Signed out: the site redirects to the login page, which arrives as HTML.
+        // A web page instead of the zip: the login page (signed out) or Cloudflare's robot check.
+        // Saves what came back (status, address, headers' names, page title; no page content) to
+        // Documents/vault_download.json.
         if (h.mimeType ?? "").contains("html") || h.url?.path.contains("login") == true {
+            let html = String(decoding: (try? FileHandle(forReadingFrom: tmp).read(upToCount: 200_000)) ?? Data(), as: UTF8.self).lowercased()
             try? FileManager.default.removeItem(at: tmp)
-            signedIn = false
-            throw VaultError.notSignedIn
+            let bot = Self.isBotCheck(html, h)
+            let login = h.url?.path.contains("login") == true || html.contains("name=\"password\"")
+            let d: [String: Any] = ["time": Date().timeIntervalSince1970, "item": item.id, "status": h.statusCode,
+                                    "finalURL": h.url?.absoluteString ?? "", "mime": h.mimeType ?? "",
+                                    "pageTitle": Self.pageTitle(html), "botCheck": bot, "loginForm": login,
+                                    "headers": h.allHeaderFields.keys.map { "\($0)" }.sorted()]
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            if let j = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted]) { try? j.write(to: docs.appendingPathComponent("vault_download.json")) }
+            if bot { throw VaultError.botCheck }
+            if login { signedIn = false; throw VaultError.notSignedIn }
+            throw VaultError.notAZip
         }
-        let head = (try? FileHandle(forReadingFrom: tmp).read(upToCount: 4)) ?? nil
-        guard head == Data([0x50, 0x4B, 0x03, 0x04]) else {
+        let head = ((try? FileHandle(forReadingFrom: tmp).read(upToCount: 16)) ?? nil) ?? Data()
+        let isZip = head.starts(with: [0x50, 0x4B, 0x03, 0x04])
+        let audioExt = isZip ? nil : Self.audioExtension(head: head, response: h)
+        guard isZip || audioExt != nil else {
+            // Keep a note of what came instead (type, suggested name, first bytes; no content).
+            let size = (try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? Int) ?? 0
+            let d: [String: Any] = ["time": Date().timeIntervalSince1970, "item": item.id, "status": h.statusCode,
+                                    "finalURL": h.url?.absoluteString ?? "", "mime": h.mimeType ?? "",
+                                    "suggestedName": h.suggestedFilename ?? "", "bytes": size,
+                                    "firstBytes": head.map { String(format: "%02x", $0) }.joined(separator: " "),
+                                    "headers": h.allHeaderFields.keys.map { "\($0)" }.sorted()]
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            if let j = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted]) { try? j.write(to: docs.appendingPathComponent("vault_download.json")) }
             try? FileManager.default.removeItem(at: tmp)
             throw VaultError.notAZip
         }
@@ -165,6 +207,22 @@ final class AudioVault: NSObject {
         try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.moveItem(at: tmp, to: dest)
         progress = 1
+        return audioExt
+    }
+
+    /// The extension for a downloaded audio file: from the name the site suggests, else the first bytes.
+    nonisolated static func audioExtension(head: Data, response: HTTPURLResponse) -> String? {
+        let named = ((response.suggestedFilename ?? "") as NSString).pathExtension.lowercased()
+        let b = [UInt8](head)
+        let looksAudio = b.starts(with: Array("ID3".utf8)) || (b.count > 1 && b[0] == 0xFF && b[1] & 0xE0 == 0xE0)
+            || (b.count >= 8 && Array(b[4..<8]) == Array("ftyp".utf8)) || b.starts(with: Array("RIFF".utf8))
+            || b.starts(with: Array("fLaC".utf8)) || (response.mimeType ?? "").hasPrefix("audio/")
+        guard looksAudio else { return nil }
+        if audioExtensions.contains(named) { return named }
+        if b.count >= 8 && Array(b[4..<8]) == Array("ftyp".utf8) { return "m4a" }
+        if b.starts(with: Array("RIFF".utf8)) { return "wav" }
+        if b.starts(with: Array("fLaC".utf8)) { return "flac" }
+        return "mp3"
     }
 }
 
