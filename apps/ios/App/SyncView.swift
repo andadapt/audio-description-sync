@@ -220,6 +220,7 @@ final class SyncController {
         watchAudioSession()
         headphonesGone = !Self.headphonesConnected()
         micBuffers = 0; samplesFed = 0; convertErrors = 0; startedAt = Date(); warnedNoSound = false; lastWallAtEnd = nil
+        archiveLastSession()
         try? FileManager.default.removeItem(at: micURL)
         // Test recordings only with Settings > Developer tools on.
         if Developer.enabled, UserDefaults.standard.object(forKey: "sync.saveMic") as? Bool ?? true {
@@ -229,6 +230,9 @@ final class SyncController {
                                    commonFormat: .pcmFormatFloat32, interleaved: false)
         }
         try? FileManager.default.removeItem(at: logURL)
+        let info: [String: Any] = ["started": Date().timeIntervalSince1970, "title": titleName, "titleID": titleID,
+                                   "episode": chosenEpisode ?? "season", "adverts": autoAdverts]
+        if let d = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted]) { try? d.write(to: sessionURL, options: .atomic) }
         heardBeeps = false; eventCount = 0; plays = []; anchor = nil
         player?.start()
         playTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -458,6 +462,35 @@ final class SyncController {
                                 "outputs": s.currentRoute.outputs.map { "\($0.portType.rawValue) \($0.portName)" },
                                 "inputAvailable": s.isInputAvailable, "recordPermission": AVAudioApplication.shared.recordPermission == .granted]
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted]) { try? data.write(to: diagURL) }
+    }
+
+    let sessionURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("sync_session.json")
+    static let keepSessions = 8
+
+    /// Moves the last session's log, mic recording and diagnostics to Documents/Sessions/<date time> <title>
+    /// <episode>/ so a new start doesn't overwrite them; keeps the newest `keepSessions`.
+    private func archiveLastSession() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: logURL.path) else { return }
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let root = docs.appendingPathComponent("Sessions")
+        var started = (try? fm.attributesOfItem(atPath: logURL.path)[.modificationDate] as? Date) ?? Date()
+        var name = "", ep = ""
+        if let d = try? Data(contentsOf: sessionURL), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            if let t = j["started"] as? Double { started = Date(timeIntervalSince1970: t) }
+            name = j["title"] as? String ?? ""; ep = j["episode"] as? String ?? ""
+        }
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_GB_POSIX"); f.dateFormat = "yyyy-MM-dd HHmm"
+        let safe = String((name.prefix(40) + " " + ep).map { $0.isLetter || $0.isNumber || $0 == " " ? $0 : "-" })
+        let dir = root.appendingPathComponent("\(f.string(from: started)) \(safe)".trimmingCharacters(in: .whitespaces))
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        for u in [logURL, micURL, diagURL, sessionURL] where fm.fileExists(atPath: u.path) {
+            try? fm.removeItem(at: dir.appendingPathComponent(u.lastPathComponent))
+            try? fm.moveItem(at: u, to: dir.appendingPathComponent(u.lastPathComponent))
+        }
+        let all = ((try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.hasDirectoryPath }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        for old in all.dropFirst(Self.keepSessions) { try? fm.removeItem(at: old) }
     }
 
     private func saveLog() {

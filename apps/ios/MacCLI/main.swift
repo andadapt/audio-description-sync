@@ -136,6 +136,12 @@ case "synctest":
     if let v = env["AD_MAX_NEAR"].flatMap(Int.init) { AD_MAX_NEAR = v }
     if let v = env["AD_NARRATION"].flatMap(Double.init) { AD_NARRATION = v }
     if env["AD_NARRATION_RESET"] == "1" { AD_NARRATION_RESET = true }
+    if env["AD_NARRATION_RESET"] == "0" { AD_NARRATION_RESET = false }
+    if let v = env["AD_NARRATION_LOUD"].flatMap(Double.init) { AD_NARRATION_LOUD = v }
+    if let v = env["AD_WINDOW_S"].flatMap(Double.init) { AD_WINDOW_S = v }
+    if let v = env["AD_CATCHUP_MAX"].flatMap(Double.init) { AD_CATCHUP_MAX = v }
+    if let v = env["AD_CATCHUP_MIN"].flatMap(Double.init) { AD_CATCHUP_MIN = v }
+    if let v = env["FREE_CHECK_EVERY"].flatMap(Double.init) { FREE_CHECK_EVERY = v }
     if env["AD_DEBUG"] == "1" { engine.adDebug = { t, c, l, p in print(String(format: "ADDBG %.1f %.2f %.2f %d %d %d %d", t, c, l, p.peaks, p.near, p.best, p.second)) } }
     if let only = ProcessInfo.processInfo.environment["ONLY_EP"], let i = cat.names.firstIndex(of: only) { engine.onlyEpisode = i }   // ONLY_EP=E02
     // Narration intervals from the Mac pipeline run (output/<show>/mac), if present.

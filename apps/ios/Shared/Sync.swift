@@ -35,7 +35,7 @@ let LONG_CHECK_S = 10.0, LONG_CHECK_MIN = 1.5
 let NEAR_JUMP_S = 8.0
 let SETTLE_S = 15.0           // watch-through mode: keep checking this long after a lock, then go with the show
 let FREE_NUDGE_MAX = 0.05     // ...after which a strong match may nudge the timing by at most this much
-let FREE_CHECK_EVERY = 2.0    // ...checked this often
+var FREE_CHECK_EVERY = 2.0    // ...checked this often
 let FREE_LOOKUP_EVERY = 6.0   // ...and looked up this often, to catch a small jump in the timeline
 let FREE_SHIFT_MAX = 2.5      // ...of at most this much         // while confident, ignore lookups this close to the current position (same episode)
 let COAST_NARRATION = 0.25   // coast through a failed check if at least this share of the window is narration
@@ -50,8 +50,17 @@ var AD_MIN_PEAKS = 120, AD_MAX_VOTES = 20, AD_MAX_NEAR = 4, AD_CHECKS = 4, AD_WI
 var AD_WEAK = 2.0, AD_LEVEL = 0.5
 // Where the described soundtrack is mostly narration (at least AD_NARRATION of the window), a mismatch
 // is expected (the TV has no describer), so the check is left out: AD_NARRATION_RESET = it also
-// restarts the count, else it's just skipped.
-var AD_NARRATION = 0.25, AD_NARRATION_RESET = true
+// restarts the count, else it's just skipped. 0 = off (default since 2026-12-08: Prime breaks fall at
+// scene changes, where the describer speaks, and this rule delayed or missed them; Mac grid on real
+// Prime adverts: 81 of 84 breaks caught instead of 49, no extra false alarms on Prime).
+var AD_NARRATION = 0.0, AD_NARRATION_RESET = true
+// ...unless the mic is at least AD_NARRATION_LOUD times its usual level (adverts are louder than the
+// programme): then the check counts anyway. 0 = off.
+var AD_NARRATION_LOUD = 0.0
+// Catch-up after a missed break: two distinctive lookups that agree the programme is the same episode,
+// AD_CATCHUP_MIN to AD_CATCHUP_MAX s behind our timeline, while our own check is weak, move it back
+// (Prime carries on from where it stopped). 0 = off.
+var AD_CATCHUP_MIN = 5.0, AD_CATCHUP_MAX = 180.0
 
 /// Fingerprints of a season, plus the reference audio (16 kHz Int16) for fine verification.
 final class FingerprintCatalog: @unchecked Sendable {
@@ -656,7 +665,8 @@ final class SyncEngine {
         if conf < AD_WEAK && level >= AD_LEVEL {
             notProgramme = p.peaks >= AD_MIN_PEAKS && p.near <= AD_MAX_NEAR && p.best <= AD_MAX_VOTES
         }
-        if notProgramme && narrationShare(ep, lstart, lstart + Double(lw.count) / SR) >= AD_NARRATION {
+        if notProgramme && !(AD_NARRATION_LOUD > 0 && level >= AD_NARRATION_LOUD)
+            && AD_NARRATION > 0 && narrationShare(ep, lstart, lstart + Double(lw.count) / SR) >= AD_NARRATION {
             if AD_NARRATION_RESET { adChecks = 0; adFrom = nil }
             return false
         }
@@ -696,6 +706,18 @@ final class SyncEngine {
             // can have a second more or less than the AD track at an ad-break point). Two distinctive,
             // agreeing lookups are needed. Anything further away is ignored: repeated music and songs
             // match elsewhere, and real skips are the viewer's to re-sync.
+            if detectAdverts, AD_CATCHUP_MAX > 0, m.distinctive, let L = locked, L.ep == m.episode,
+               L.start - start >= AD_CATCHUP_MIN, L.start - start <= AD_CATCHUP_MAX {
+                let ownWeak = (catalogConfOfLastFreeCheck ?? TRACK_SURE) < AD_WEAK
+                if ownWeak, challenger.map({ $0.ep == m.episode && abs($0.start - start) < 0.1 }) ?? false {
+                    locked = (m.episode, start); lockedAt = now; distinctConfirmed = true; challenger = nil
+                    failures = 0; recentOK = true; adChecks = 0; adFrom = nil
+                    log("lock", wall, end, ep: m.episode, pos: m.time + secs, votes: m.votes, verify: m.verify)
+                } else {
+                    challenger = (m.episode, start)
+                }
+                return
+            }
             guard m.distinctive, let L = locked, L.ep == m.episode, abs(L.start - start) <= FREE_SHIFT_MAX else { challenger = nil; return }
             // When our own check has just come back weak, one strong lookup is enough for a small shift.
             let ownWeak = (catalogConfOfLastFreeCheck ?? TRACK_SURE) < 2.0
