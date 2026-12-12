@@ -163,7 +163,7 @@ func decodeVoiceIsolated(_ audio: URL, tmp: URL) throws -> [Float] {
     // whole hour-long episode closed the app on the phone. Each piece warms up on the second before it.
     let pieces = stride(from: 0.0, to: seconds, by: 60.0).map { NarrationClip(episode: "", start: $0, end: min(seconds, $0 + 60)) }
     do {
-        try isolateNarration(source: audio, clips: pieces, to: iso)
+        try isolateNarration(source: audio, clips: pieces, to: iso, fadeOut: 0.02)
     } catch {
         return try decode(audio)
     }

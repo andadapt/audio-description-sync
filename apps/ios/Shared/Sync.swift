@@ -767,16 +767,23 @@ final class SyncEngine {
 
 /// Narration intervals per episode from pipeline output (`<ep>_voice.json`, or `<ep>_pipeline.json`),
 /// in catalog order. Episodes without a file get no intervals.
-func loadNarration(names: [String], dirs: [URL]) -> [[(start: Double, end: Double)]] {
+/// `tail`: for playback, carry each line on up to `tail` s past the transcriber's end of its last word
+/// (it marks word ends early: Rings E08, the voice runs on a median 0.35 s, 95% within 0.55 s), but not
+/// into the next transcript phrase (narration or dialogue: isolation keeps every voice), and never less
+/// than NARRATION_MIN_TAIL. 0 = the transcriber's ends (the sync engine's narration map).
+func loadNarration(names: [String], dirs: [URL], tail: Double = 0) -> [[(start: Double, end: Double)]] {
     names.map { ep in
         for dir in dirs {
             for f in ["\(ep)_voice.json", "\(ep)_pipeline.json"] {
                 let url = dir.appendingPathComponent(f)
                 guard let data = try? Data(contentsOf: url),
                       let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { continue }
+                let starts = rows.compactMap { $0["start"] as? Double }.sorted()
                 return rows.compactMap { r in
                     guard r["narration"] as? Bool == true, let a = r["start"] as? Double, let b = r["end"] as? Double else { return nil }
-                    return (a, b)
+                    guard tail > 0 else { return (a, b) }
+                    let next = starts.first { $0 > a } ?? .infinity
+                    return (a, max(b + NARRATION_MIN_TAIL, min(b + tail, next - 0.05)))
                 }
             }
         }

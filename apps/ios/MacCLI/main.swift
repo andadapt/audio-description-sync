@@ -193,7 +193,7 @@ case "isolate":
         .filter { $0.pathExtension == "mp3" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     let names = files.map { $0.deletingPathExtension().lastPathComponent }
     let want = Set(args.dropFirst(5))
-    let narr = loadNarration(names: names, dirs: [narrDir])
+    let narr = loadNarration(names: names, dirs: [narrDir], tail: Double(ProcessInfo.processInfo.environment["TAIL"] ?? "") ?? NARRATION_TAIL)
     for (f, (ep, iv)) in zip(files, zip(names, narr)) where want.isEmpty || want.contains(ep) {
         let t0 = now()
         let clips = narrationClips(episode: ep, intervals: iv)

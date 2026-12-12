@@ -12,7 +12,7 @@ enum WatchPrep {
     /// Narration intervals per episode name (E01 …), from the detection results.
     static func narration(files: [URL], dirs: [URL]) -> [String: [(start: Double, end: Double)]] {
         let names = files.map { $0.deletingPathExtension().lastPathComponent }
-        return Dictionary(uniqueKeysWithValues: zip(names, loadNarration(names: names, dirs: dirs)))
+        return Dictionary(uniqueKeysWithValues: zip(names, loadNarration(names: names, dirs: dirs, tail: NARRATION_TAIL)))
     }
 
     /// A fixed description of the clips (sorted keys: JSONEncoder's key order can change between

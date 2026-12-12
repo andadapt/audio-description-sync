@@ -184,8 +184,10 @@ final class SyncController {
         engine.narration = loadNarration(names: catalog.names, dirs: narrationDirs)
         narrationEpisodes = engine.narration.filter { !$0.isEmpty }.count
         if player == nil {
+            // Played lines carry on past the last word's end (the engine's map uses the plain ends).
+            let played = loadNarration(names: catalog.names, dirs: narrationDirs, tail: NARRATION_TAIL)
             var byEp: [String: [(start: Double, end: Double)]] = [:]
-            for (i, n) in catalog.names.enumerated() { byEp[n] = engine.narration[i] }
+            for (i, n) in catalog.names.enumerated() { byEp[n] = played[i] }
             let files = await cleanNarration(byEp)
             player = NarrationPlayer(engine: audioEngine, episodeFiles: files, narration: byEp)
             player?.onPlay = { [weak self] clip, hearAt in self?.logPlay(clip, hearAt) }
