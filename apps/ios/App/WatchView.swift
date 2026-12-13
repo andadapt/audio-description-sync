@@ -1,6 +1,7 @@
 // Watch tab: what's on, the status, and the viewer's controls (Pause/Resume, Re-sync, Stop).
 // Normally opened from the Library by choosing an episode, which starts listening straight away.
 // Narration options are in Settings; the statistics show only with Developer tools on.
+import AVFoundation
 import SwiftUI
 
 extension SyncController {
@@ -32,6 +33,23 @@ struct WatchView: View {
     @Environment(Library.self) private var library
     @Environment(AppNavigation.self) private var nav
     @AppStorage(Developer.key) private var developer = false
+    @State private var runtime: String?
+
+    /// The chosen episode's audio file (the film's, if there's only one); nil when not sure which.
+    private var chosenFile: URL? {
+        if controller.episodeFiles.count == 1 { return controller.episodeFiles[0] }
+        guard let ep = controller.chosenEpisode else { return nil }
+        return controller.episodeFiles.first { $0.deletingPathExtension().lastPathComponent == ep }
+    }
+
+    /// "1 hour, 13 minutes", from the length of the audio-described soundtrack.
+    private static func runtime(of file: URL) async -> String? {
+        guard let d = try? await AVURLAsset(url: file).load(.duration), d.seconds.isFinite, d.seconds > 0 else { return nil }
+        let f = DateComponentsFormatter()
+        f.allowedUnits = d.seconds >= 3600 ? [.hour, .minute] : [.minute]
+        f.unitsStyle = .full
+        return f.string(from: (d.seconds / 60).rounded() * 60)
+    }
 
     private func useSelected() {
         guard !controller.isBusy, let t = library.selected else { return }
@@ -60,6 +78,9 @@ struct WatchView: View {
                         Text(sync.nowShowing)
                             .font(.headline)
                             .accessibilityAddTraits(.isHeader)
+                        if let runtime {
+                            Text("Runtime: \(runtime)")
+                        }
                         Text(sync.status)
                             .font(.title3)
                             .accessibilityAddTraits(.updatesFrequently)
@@ -103,6 +124,10 @@ struct WatchView: View {
             }
             .navigationTitle("Watch")
             .onAppear { useSelected() }
+            .task(id: chosenFile) {
+                runtime = nil
+                if let f = chosenFile { runtime = await Self.runtime(of: f) }
+            }
             .onChange(of: library.selectedID) { useSelected() }
             .accessibilityAction(.magicTap) { sync.togglePause() }
         }
