@@ -138,11 +138,19 @@ actor OpenSubtitles {
         return out.sorted { $0.downloads > $1.downloads }
     }
 
-    /// The best English subtitle file for an episode (or the film): the most downloaded version.
+    /// The best English subtitle file for an episode (or the film). Hearing-impaired versions come
+    /// first: they mark speech in another language ("[in Sindarin]"), which finds translated subtitles
+    /// the describer reads (Translations.swift), and their sound cues are ignored when matching.
+    /// Order: trusted hearing-impaired, any hearing-impaired, then the most downloaded.
     func bestFile(feature: (id: Int, imdb: Int?), season: Int?, episode: Int?) async throws -> SubtitleVersion {
-        guard let best = try await versions(feature: feature, season: season, episode: episode).first
+        guard let best = Self.preferred(try await versions(feature: feature, season: season, episode: episode))
         else { throw SubtitleError.notFound(episode.map { "episode \($0)" } ?? "this film") }
         return best
+    }
+
+    /// From versions sorted most downloaded first, the one to use (see `bestFile`).
+    nonisolated static func preferred(_ versions: [SubtitleVersion]) -> SubtitleVersion? {
+        versions.first { $0.hearingImpaired && $0.trusted } ?? versions.first { $0.hearingImpaired } ?? versions.first
     }
 
     /// Download one subtitle file as text. Returns the text and how many downloads remain today.
