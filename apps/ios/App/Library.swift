@@ -24,6 +24,8 @@ struct LibraryTitle: Identifiable, Codable, Hashable {
     /// step finished since. After two, it waits for the person, so a step that always stops the app
     /// can't keep restarting it.
     var resumes: Int? = nil
+    /// Experiment: also play translated subtitles the describer reads (Translations.swift). Off unless switched on.
+    var readTranslations: Bool? = nil
 }
 
 /// How far one episode has got. The steps, in the order processing does them.
@@ -446,26 +448,40 @@ final class Library {
 
     /// When the decision rules change in a new version: decide each ready title's lines again from its
     /// saved voice results, and clean up the narration again where lines changed. Waits for other work.
-    func applyNarrationRules() async {
-        for t in titles where t.stage == .ready {
-            let results = folder(t).appendingPathComponent("results")
-            let files = audioFiles(t)
-            let changed = await Task.detached(priority: .userInitiated) { () -> Int in
-                var n = 0
-                for f in files {
-                    let url = results.appendingPathComponent("\(f.deletingPathExtension().lastPathComponent)_voice.json")
-                    guard let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [[String: Any]] else { continue }
-                    let r = redecideVoiceRows(rows)
-                    guard r.changed > 0 else { continue }
-                    try? JSONSerialization.data(withJSONObject: r.rows, options: [.prettyPrinted]).write(to: url, options: .atomic)
-                    n += r.changed
-                }
-                return n
+    func applyNarrationRules(only id: String? = nil) async {
+        for t in titles where t.stage == .ready && (id == nil || t.id == id) {
+            let results = folder(t).appendingPathComponent("results"), subs = folder(t).appendingPathComponent("subs")
+            let files = audioFiles(t), translations = t.readTranslations == true
+            let changed = await Task.detached(priority: .userInitiated) {
+                Self.redecide(files: files, results: results, subs: subs, translations: translations)
             }.value
             guard changed > 0 else { continue }
             while processingID != nil { try? await Task.sleep(for: .seconds(2)) }
             if let current = titles.first(where: { $0.id == t.id }) { await prepareForWatching(current, quietly: true) }
         }
+    }
+
+    /// Decide each episode's lines again from its saved voice results; returns how many changed.
+    nonisolated static func redecide(files: [URL], results: URL, subs: URL, translations: Bool) -> Int {
+        var n = 0
+        for f in files {
+            let ep = f.deletingPathExtension().lastPathComponent
+            let url = results.appendingPathComponent("\(ep)_voice.json")
+            guard let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [[String: Any]] else { continue }
+            let srt = translations ? try? String(contentsOf: subs.appendingPathComponent("\(ep).srt"), encoding: .utf8) : nil
+            let r = redecideVoiceRows(rows, translations: translations, srt: srt)
+            guard r.changed > 0 else { continue }
+            try? JSONSerialization.data(withJSONObject: r.rows, options: [.prettyPrinted]).write(to: url, options: .atomic)
+            n += r.changed
+        }
+        return n
+    }
+
+    /// Switch reading translated subtitles on or off for a title, then decide its lines again and
+    /// clean up the narration where they changed.
+    func setReadTranslations(_ t: LibraryTitle, _ on: Bool) async {
+        update(t.id) { $0.readTranslations = on }
+        await applyNarrationRules(only: t.id)
     }
 
     /// Add the fingerprints and cleaned narration to a title whose narration is already found.
@@ -590,6 +606,9 @@ final class Library {
                 }
                 for e in v.episodes {
                     try JSONSerialization.data(withJSONObject: e.phrases, options: [.prettyPrinted]).write(to: results.appendingPathComponent("\(e.name)_voice.json"), options: .atomic)
+                }
+                if titles.first(where: { $0.id == id })?.readTranslations == true {
+                    _ = Self.redecide(files: files, results: results, subs: folder(t).appendingPathComponent("subs"), translations: true)
                 }
                 stepDone()
             }

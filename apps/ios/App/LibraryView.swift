@@ -312,6 +312,13 @@ struct ManageTitleView: View {
                             .disabled(library.processingID != nil)
                             .accessibilityHint("About a minute per episode. Keep the app open.")
                     }
+                    if t.stage == .ready {
+                        Toggle("Read translated subtitles", isOn: Binding(
+                            get: { t.readTranslations == true },
+                            set: { on in Task { await library.setReadTranslations(t, on) } }))
+                            .disabled(library.processingID != nil)
+                            .accessibilityHint("Experiment. For shows where characters speak another language and the describer reads the subtitles. Also plays those lines.")
+                    }
                     if developer, t.stage == .ready, !library.isWatchPrepared(t) {
                         Button("Prepare for watching") { Task { await library.prepareForWatching(t) } }
                             .disabled(library.processingID != nil)
