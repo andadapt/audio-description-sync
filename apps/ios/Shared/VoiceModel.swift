@@ -281,17 +281,21 @@ struct VoiceTrainingError: LocalizedError {
 }
 
 /// Decide again from saved voice results (*_voice.json rows), with the current settings, without
-/// training or scoring again. Returns the rows and how many decisions changed.
-func redecideVoiceRows(_ rows: [[String: Any]]) -> (rows: [[String: Any]], changed: Int) {
+/// training or scoring again. `translations`: also play translated subtitles the describer reads
+/// (Translations.swift), found with the episode's subtitles `srt`. Returns the rows and how many decisions changed.
+func redecideVoiceRows(_ rows: [[String: Any]], translations: Bool = false, srt: String? = nil) -> (rows: [[String: Any]], changed: Int) {
     let hasSubtitles = rows.contains { ($0["subtitleMatch"] as? Double ?? 0) > 0 }
-    var out = rows, changed = 0
+    var out = rows
     for i in out.indices {
-        var d = out[i]
-        d["narration"] = d["narrationBefore"]
-        guard let p = PipelinePhrase(d), let v = d["voice"] as? Double else { continue }
-        let final = hasSubtitles ? narrationWithVoice(p, voice: v) : narrationWithoutSubtitles(p, voice: v)
-        if final != (out[i]["narration"] as? Bool) { changed += 1 }
-        out[i]["narration"] = final
+        out[i]["narration"] = out[i]["narrationBefore"]
+        out[i]["translation"] = nil
+        guard let p = PipelinePhrase(out[i]), let v = out[i]["voice"] as? Double else { continue }
+        out[i]["narration"] = hasSubtitles ? narrationWithVoice(p, voice: v) : narrationWithoutSubtitles(p, voice: v)
     }
+    if translations {
+        for i in translatedSubtitleRows(out, srt: srt) { out[i]["narration"] = true; out[i]["translation"] = true }
+    }
+    let changed = out.indices.filter { (out[$0]["narration"] as? Bool) != (rows[$0]["narration"] as? Bool)
+                                        || (out[$0]["translation"] != nil) != (rows[$0]["translation"] != nil) }.count
     return (out, changed)
 }
