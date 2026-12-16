@@ -67,8 +67,9 @@ case "season":
     let audios = eps.map { media.appendingPathComponent("ad/\($0).mp3") }
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("adlab-voice-\(ProcessInfo.processInfo.processIdentifier)")
     // As the app does: voice isolation alongside stage 1, and each episode transcribed while the one
-    // before is labelled. SEQUENTIAL=1: one step after another, as before (to compare).
-    let sequential = ProcessInfo.processInfo.environment["SEQUENTIAL"] == "1"
+    // before is labelled, only with SIDE_BY_SIDE=1 (the phone's language model refuses requests then).
+    let sequential = ProcessInfo.processInfo.environment["SIDE_BY_SIDE"] != "1"
+    transcribeAhead = !sequential
     let isolation = sequential ? nil : VoiceIsolationJob(audio: audios, tmp: tmp)
     let srts = try eps.map { try String(contentsOf: media.appendingPathComponent("subs/\($0).srt"), encoding: .utf8) }
     func record(_ n: Int, _ r: EpisodePipelineResult) throws {

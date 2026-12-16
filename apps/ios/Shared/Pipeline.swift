@@ -48,8 +48,9 @@ func runEpisodesPipeline(_ eps: [(audio: URL, srt: String)],
         showing.value = i
         do {
             progress?(i, "starting")
+            if next == nil { next = transcribe(i) }
             let (segs, secs) = try await next!.value
-            next = i + 1 < eps.count ? transcribe(i + 1) : nil
+            next = transcribeAhead && i + 1 < eps.count ? transcribe(i + 1) : nil
             let r = try await labelEpisode(segs, srt: eps[i].srt, transcribeSeconds: secs) { progress?(i, $0) }
             try await saved(i, r)
         } catch {
@@ -58,6 +59,13 @@ func runEpisodesPipeline(_ eps: [(audio: URL, srt: String)],
         }
     }
 }
+
+/// Transcribe the next episode while the language model labels this one, and (Library) isolate voices
+/// for the voice step from the start. Both off: on the phone (2026-12-16) Apple's language model then
+/// refused every request as rate-limited, though the app was on screen, with either one running
+/// alongside it. On the Mac both together made a season 43% faster, with no refusals.
+var transcribeAhead = false
+var isolateAlongside = false
 
 /// A value shared between tasks.
 final class LockedValue<T>: @unchecked Sendable {

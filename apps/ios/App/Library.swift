@@ -588,7 +588,8 @@ final class Library {
         // episode's results are newer than its own. Its first part, voice isolation, needs only the
         // audio, so it starts now and runs alongside finding the narration.
         let needVoice = !todo.isEmpty || !voices.allSatisfy { Self.upToDate($0, inputs: pipelines) }
-        let isolation = needVoice ? VoiceIsolationJob(audio: files, tmp: FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(id)")) : nil
+        processingLog("process \(t.name): \(todo.count) episodes to find, transcribe ahead \(transcribeAhead), isolate alongside \(isolateAlongside)")
+        var isolation = needVoice && isolateAlongside ? VoiceIsolationJob(audio: files, tmp: FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(id)")) : nil
         do {
             if !todo.isEmpty {
                 let eps = todo.map { n in (audio: files[n], srt: (try? String(contentsOf: subs.appendingPathComponent("\(name(files[n])).srt"), encoding: .utf8)) ?? "") }
@@ -607,6 +608,9 @@ final class Library {
                 }
             }
             currentEpisode = nil
+            if needVoice && isolation == nil {
+                isolation = VoiceIsolationJob(audio: files, tmp: FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(id)"))
+            }
             if let isolation {
                 update(id) { $0.stage = .processing; $0.message = "Learning the describer's voice." }
                 let v = try await runVoiceStage(inputs.compactMap { $0 }, isolation: isolation) { msg in

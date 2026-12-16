@@ -130,6 +130,7 @@ func classifyLines(_ lines: [String], batchSize: Int = 12, structured: Bool = fa
         } catch {
             if Task.isCancelled { kinds = kinds.map { _ in "error: cancelled" } }
             else if isRateLimit(error) {
+                processingLog("rate limited (wait \(waits)): \(error)")
                 // Apple rate-limits the model while the app isn't on screen. Wait (2 s, doubling to
                 // 30 s) and ask again, for as long as it takes; never record it as an answer.
                 waiting?(true)
@@ -137,6 +138,7 @@ func classifyLines(_ lines: [String], batchSize: Int = 12, structured: Bool = fa
                 waits += 1
                 continue
             } else if failures < 2 {
+                processingLog("language model error (try \(failures + 1)): \(error)")
                 failures += 1
                 try? await Task.sleep(for: .seconds(1))
                 continue
@@ -155,4 +157,19 @@ func classifyLines(_ lines: [String], batchSize: Int = 12, structured: Bool = fa
         }
     }
     return out
+}
+
+/// Diagnostics: a line with the time appended to Documents/processing_log.txt (read it from the Mac
+/// with devicectl). Kept under 1 MB.
+func processingLog(_ msg: String) {
+    let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("processing_log.txt")
+    let line = ISO8601DateFormatter().string(from: Date()) + " " + msg + "\n"
+    if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 1_000_000 {
+        try? FileManager.default.removeItem(at: url)
+    }
+    if let fh = try? FileHandle(forWritingTo: url) {
+        _ = try? fh.seekToEnd(); try? fh.write(contentsOf: Data(line.utf8)); try? fh.close()
+    } else {
+        try? Data(line.utf8).write(to: url)
+    }
 }
