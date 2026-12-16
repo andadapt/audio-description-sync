@@ -42,8 +42,10 @@ func subtitleCues(srt: String) -> [SubtitleCue] {
 /// from a cue tagged "[in Sindarin]", "[speaking Quenya]", "[Adar, in Black Speech]" … through the cues
 /// that follow within 4 s, until one tagged "[in English]". Tags about a voice ("[in a deep voice]") don't count.
 func foreignPassages(_ cues: [SubtitleCue]) -> [ClosedRange<Double>] {
-    let language = try! NSRegularExpression(pattern: #"\b(?:in|speaking|speaks)\s+(?!English\b)[A-Z][a-z]+"#)
-    let english = try! NSRegularExpression(pattern: #"\bin English\b"#)
+    // The language keeps its capital ("[in Sindarin]", not "[in distance]"); the word before it needn't
+    // ("[In Sindarin]", "[Speaking Quenya]").
+    let language = try! NSRegularExpression(pattern: #"\b(?:[Ii]n|[Ss]peaking|[Ss]peaks)\s+(?!English\b)[A-Z][a-z]+"#)
+    let english = try! NSRegularExpression(pattern: #"\b[Ii]n English\b"#)
     let tag = try! NSRegularExpression(pattern: #"\[([^\]]*)\]"#)
     func has(_ re: NSRegularExpression, _ s: String) -> Bool { re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil }
     var spans: [ClosedRange<Double>] = []

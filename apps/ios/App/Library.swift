@@ -570,38 +570,46 @@ final class Library {
         /// A step finished and was saved: progress, so stopping again may carry on by itself.
         func stepDone() { update(id) { $0.resumes = nil } }
         let started = Date()
-        var inputs: [VoiceEpisodeInput] = []
-        do {
-            for (n, f) in files.enumerated() {
-                let ep = f.deletingPathExtension().lastPathComponent
-                let srtURL = subs.appendingPathComponent("\(ep).srt")
-                let out = results.appendingPathComponent("\(ep)_pipeline.json")
-                // Saved results with failed language-model lines (from before 2026-12-06) are redone.
-                if Self.upToDate(out, inputs: [f, srtURL]),
-                   let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: out))) as? [[String: Any]],
-                   !rows.contains(where: { ($0["modelLabel"] as? String)?.hasPrefix("error") == true }) {
-                    inputs.append(VoiceEpisodeInput(name: ep, audio: f, phrases: rows.compactMap(PipelinePhrase.init)))
-                    continue
-                }
-                let srt = (try? String(contentsOf: srtURL, encoding: .utf8)) ?? ""
-                let label = files.count == 1 ? "" : "Episode \(n + 1) of \(files.count): "
-                currentEpisode = ep
-                update(id) { $0.stage = .processing; $0.message = "\(label)starting." }
-                let r = try await runEpisodePipeline(audio: f, srt: srt) { msg in
-                    Task { @MainActor in self.update(id) { $0.message = "\(label)\(msg)." } }
-                }
-                try JSONSerialization.data(withJSONObject: r.phrases, options: [.prettyPrinted]).write(to: out, options: .atomic)
-                inputs.append(VoiceEpisodeInput(name: ep, audio: f, phrases: r.phrases.compactMap(PipelinePhrase.init)))
-                stepDone()
+        let name = { (f: URL) in f.deletingPathExtension().lastPathComponent }
+        let pipelines = files.map { results.appendingPathComponent("\(name($0))_pipeline.json") }
+        let voices = files.map { results.appendingPathComponent("\(name($0))_voice.json") }
+        // Episodes whose saved results can be used; the rest are found again. Saved results with
+        // failed language-model lines (from before 2026-12-06) are redone.
+        var inputs = [VoiceEpisodeInput?](repeating: nil, count: files.count)
+        for (n, f) in files.enumerated() {
+            if Self.upToDate(pipelines[n], inputs: [f, subs.appendingPathComponent("\(name(f)).srt")]),
+               let rows = (try? JSONSerialization.jsonObject(with: Data(contentsOf: pipelines[n]))) as? [[String: Any]],
+               !rows.contains(where: { ($0["modelLabel"] as? String)?.hasPrefix("error") == true }) {
+                inputs[n] = VoiceEpisodeInput(name: name(f), audio: f, phrases: rows.compactMap(PipelinePhrase.init))
             }
-            // The voice step learns the describer across the whole title, so it's redone if any
-            // episode's results are newer than its own.
-            let pipelines = files.map { results.appendingPathComponent("\($0.deletingPathExtension().lastPathComponent)_pipeline.json") }
-            let voices = files.map { results.appendingPathComponent("\($0.deletingPathExtension().lastPathComponent)_voice.json") }
+        }
+        let todo = files.indices.filter { inputs[$0] == nil }
+        // The voice step learns the describer across the whole title, so it's redone if any
+        // episode's results are newer than its own. Its first part, voice isolation, needs only the
+        // audio, so it starts now and runs alongside finding the narration.
+        let needVoice = !todo.isEmpty || !voices.allSatisfy { Self.upToDate($0, inputs: pipelines) }
+        let isolation = needVoice ? VoiceIsolationJob(audio: files, tmp: FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(id)")) : nil
+        do {
+            if !todo.isEmpty {
+                let eps = todo.map { n in (audio: files[n], srt: (try? String(contentsOf: subs.appendingPathComponent("\(name(files[n])).srt"), encoding: .utf8)) ?? "") }
+                let label = { (k: Int) in files.count == 1 ? "" : "Episode \(todo[k] + 1) of \(files.count): " }
+                update(id) { $0.stage = .processing }
+                try await runEpisodesPipeline(eps, progress: { k, msg in
+                    Task { @MainActor in
+                        self.currentEpisode = name(files[todo[k]])
+                        self.update(id) { $0.message = "\(label(k))\(msg)." }
+                    }
+                }) { @MainActor k, r in
+                    let n = todo[k]
+                    try JSONSerialization.data(withJSONObject: r.phrases, options: [.prettyPrinted]).write(to: pipelines[n], options: .atomic)
+                    inputs[n] = VoiceEpisodeInput(name: name(files[n]), audio: files[n], phrases: r.phrases.compactMap(PipelinePhrase.init))
+                    stepDone()
+                }
+            }
             currentEpisode = nil
-            if !voices.allSatisfy({ Self.upToDate($0, inputs: pipelines) }) {
+            if let isolation {
                 update(id) { $0.stage = .processing; $0.message = "Learning the describer's voice." }
-                let v = try await runVoiceStage(inputs, tmp: FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(id)")) { msg in
+                let v = try await runVoiceStage(inputs.compactMap { $0 }, isolation: isolation) { msg in
                     Task { @MainActor in self.update(id) { $0.message = msg.prefix(1).uppercased() + msg.dropFirst() + "." } }
                 }
                 for e in v.episodes {
@@ -630,6 +638,7 @@ final class Library {
             update(id) { $0.stage = .ready; $0.resumes = nil; $0.message = "Ready to watch. Found \(lines) narration lines, in \(mins) minute\(mins == 1 ? "" : "s")." }
             AccessibilityNotification.Announcement("\(t.name) is ready to watch.").post()
         } catch {
+            await isolation?.discard()
             update(id) { $0.stage = .failed; $0.resumes = nil; $0.message = "Processing failed: \(error.localizedDescription). Choose Find the narration to carry on from where it got to." }
         }
     }

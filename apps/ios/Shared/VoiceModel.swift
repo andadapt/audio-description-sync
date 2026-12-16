@@ -143,18 +143,17 @@ func trainVoiceModel(_ data: [String: [URL]]) throws -> MLModel {
     return try MLSoundClassifier(trainingData: .filesByLabel(data), parameters: params).model
 }
 
-/// 16 kHz samples to and from a temporary raw file (native Float32).
-func saveSamples(_ samples: [Float], to url: URL) throws {
-    try samples.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: url)
-}
+/// 16 kHz samples from a temporary raw file (native Float32), as written by saveVoiceIsolated.
 func loadSamples(_ url: URL) throws -> [Float] {
     let d = try Data(contentsOf: url, options: .alwaysMapped)
     return d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
 }
 
 /// Decode an episode with everything but voices removed (Apple's sound isolation, the same unit
-/// used for playback), as 16 kHz mono. Falls back to the plain mix if isolation isn't available.
-func decodeVoiceIsolated(_ audio: URL, tmp: URL) throws -> [Float] {
+/// used for playback), as 16 kHz mono, into `dest` (raw Float32, for loadSamples). Falls back to the
+/// plain mix if isolation isn't available. Written a piece at a time: holding the samples (230 MB for
+/// an hour) and a copy to save them doubled that while transcription and the language model ran too.
+func saveVoiceIsolated(_ audio: URL, tmp: URL, to dest: URL) throws {
     let f = try AVAudioFile(forReading: audio)
     let seconds = Double(f.length) / f.processingFormat.sampleRate
     let iso = tmp.appendingPathComponent(UUID().uuidString + ".caf")
@@ -162,12 +161,17 @@ func decodeVoiceIsolated(_ audio: URL, tmp: URL) throws -> [Float] {
     // In 60 s pieces: isolateNarration reads each clip whole (several full-rate copies), which for a
     // whole hour-long episode closed the app on the phone. Each piece warms up on the second before it.
     let pieces = stride(from: 0.0, to: seconds, by: 60.0).map { NarrationClip(episode: "", start: $0, end: min(seconds, $0 + 60)) }
+    var source = iso
     do {
         try isolateNarration(source: audio, clips: pieces, to: iso, fadeOut: 0.02)
     } catch {
-        return try decode(audio)
+        source = audio
     }
-    return try decode(iso)
+    try? FileManager.default.removeItem(at: dest)
+    FileManager.default.createFile(atPath: dest.path, contents: nil)
+    let fh = try FileHandle(forWritingTo: dest)
+    defer { try? fh.close() }
+    try decodeChunks(source) { try fh.write(contentsOf: Data(buffer: $0)) }
 }
 
 private final class WindowCollector: NSObject, SNResultsObserving {

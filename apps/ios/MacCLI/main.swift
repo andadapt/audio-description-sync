@@ -64,26 +64,40 @@ case "season":
     var inputs: [VoiceEpisodeInput] = []
     var timing: [[String: Any]] = []
     let t0 = now()
-    for ep in eps {
-        let audio = media.appendingPathComponent("ad/\(ep).mp3")
-        let srt = try String(contentsOf: media.appendingPathComponent("subs/\(ep).srt"), encoding: .utf8)
-        let r = try await runEpisodePipeline(audio: audio, srt: srt)
+    let audios = eps.map { media.appendingPathComponent("ad/\($0).mp3") }
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("adlab-voice-\(ProcessInfo.processInfo.processIdentifier)")
+    // As the app does: voice isolation alongside stage 1, and each episode transcribed while the one
+    // before is labelled. SEQUENTIAL=1: one step after another, as before (to compare).
+    let sequential = ProcessInfo.processInfo.environment["SEQUENTIAL"] == "1"
+    let isolation = sequential ? nil : VoiceIsolationJob(audio: audios, tmp: tmp)
+    let srts = try eps.map { try String(contentsOf: media.appendingPathComponent("subs/\($0).srt"), encoding: .utf8) }
+    func record(_ n: Int, _ r: EpisodePipelineResult) throws {
+        let ep = eps[n]
         try JSONSerialization.data(withJSONObject: r.phrases, options: [.prettyPrinted]).write(to: outDir.appendingPathComponent("\(ep)_pipeline.json"))
         try enc.encode(r.segments).write(to: outDir.appendingPathComponent("\(ep)_transcript.json"))
-        print(String(format: "%@: %d phrases, transcribed %.1f s, %d asked, labelled %.1f s, %d narration, %d refused/unclear",
-                     ep, r.segments.count, r.transcribeSeconds, r.asked, r.labelSeconds, r.narration, r.refused))
+        print(String(format: "%@: %d phrases, transcribed %.1f s, %d asked, labelled %.1f s, %d narration, %d refused/unclear (at %.0f s)",
+                     ep, r.segments.count, r.transcribeSeconds, r.asked, r.labelSeconds, r.narration, r.refused, now() - t0))
         timing.append(["episode": ep, "phrases": r.segments.count, "transcribeSeconds": r.transcribeSeconds,
                        "labelSeconds": r.labelSeconds, "asked": r.asked, "narration": r.narration, "refused": r.refused])
-        inputs.append(VoiceEpisodeInput(name: ep, audio: audio, phrases: r.phrases.compactMap(PipelinePhrase.init)))
+        inputs.append(VoiceEpisodeInput(name: ep, audio: audios[n], phrases: r.phrases.compactMap(PipelinePhrase.init)))
     }
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("adlab-voice-\(ProcessInfo.processInfo.processIdentifier)")
-    let v = try await runVoiceStage(inputs, tmp: tmp) { print("  " + $0) }
+    if sequential {
+        for n in eps.indices { try record(n, try await runEpisodePipeline(audio: audios[n], srt: srts[n])) }
+    } else {
+        try await runEpisodesPipeline(Array(zip(audios, srts))) { n, r in try record(n, r) }
+    }
+    let stage1 = now() - t0
+    let v: VoiceSeasonResult
+    if let isolation { v = try await runVoiceStage(inputs, isolation: isolation) { print("  " + $0) } }
+    else { v = try await runVoiceStage(inputs, tmp: tmp) { print("  " + $0) } }
     for e in v.episodes {
         try JSONSerialization.data(withJSONObject: e.phrases, options: [.prettyPrinted]).write(to: outDir.appendingPathComponent("\(e.name)_voice.json"))
         print(String(format: "%@: voice scored in %.1f s, %d dropped, %d added", e.name, e.scoreSeconds, e.vetoed, e.rescued))
     }
-    print(String(format: "voice: trained on %d narrator and %d other clips in %.1f s; total %.0f s",
-                 v.narratorClips, v.otherClips, v.trainSeconds, now() - t0))
+    print(String(format: "stage 1 (transcribe and label) finished at %.0f s", stage1))
+    print(String(format: "voice: isolated and decoded in %.1f s, clips cut in %.1f s, trained on %d narrator and %d other clips in %.1f s, scored in %.1f s; total %.0f s",
+                 v.decodeSeconds, v.clipSeconds, v.narratorClips, v.otherClips, v.trainSeconds,
+                 v.episodes.reduce(0) { $0 + $1.scoreSeconds }, now() - t0))
     let summary: [String: Any] = ["episodes": timing, "trainSeconds": v.trainSeconds, "narratorClips": v.narratorClips,
                                   "otherClips": v.otherClips, "totalSeconds": now() - t0]
     try JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted]).write(to: outDir.appendingPathComponent("season.json"))

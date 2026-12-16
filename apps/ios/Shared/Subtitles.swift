@@ -35,7 +35,8 @@ func subtitleTokens(srt: String) -> [String] {
         let lines = block.split(separator: "\n", omittingEmptySubsequences: false)
         guard let t = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
         var cue = lines[(t + 1)...].joined(separator: "\n")
-        for pattern in ["<[^>]+>", "\\{[^}]*\\}", "\\[.*?\\]", "\\(.*?\\)", "♪"] {
+        // (?s): a [sound cue] or (aside) can run over two lines of a cue.
+        for pattern in ["<[^>]+>", "\\{[^}]*\\}", "(?s)\\[.*?\\]", "(?s)\\(.*?\\)", "♪"] {
             cue = cue.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
         }
         for w in cue.split(whereSeparator: \.isWhitespace) { out.append(contentsOf: normTokens(String(w))) }

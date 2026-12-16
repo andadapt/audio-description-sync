@@ -22,12 +22,63 @@ func runEpisodePipeline(audio: URL, srt: String,
     let tA = Date()
     let segs = splitIntoSentences(
         try await transcribeFile(audio) { secs in progress?(String(format: "transcribing, %.0f seconds done", secs)) })
+    return try await labelEpisode(segs, srt: srt, transcribeSeconds: Date().timeIntervalSince(tA), progress: progress)
+}
+
+/// Stage 1 for several episodes: the next episode is transcribed while the language model labels this
+/// one (they use different parts of the chip; on the Mac this, with voice isolation alongside, cut the
+/// time by a third). `saved` gets each episode's result, in order, as soon as it's labelled.
+/// `progress` gets the episode's place in `eps` and a message; a transcription running ahead says nothing.
+func runEpisodesPipeline(_ eps: [(audio: URL, srt: String)],
+                         progress: (@Sendable (Int, String) -> Void)? = nil,
+                         saved: (Int, EpisodePipelineResult) async throws -> Void) async throws {
+    let showing = LockedValue(0)   // the episode whose messages are shown
+    func transcribe(_ i: Int) -> Task<([TranscriptSegment], Double), Error> {
+        let audio = eps[i].audio
+        return Task.detached(priority: .userInitiated) {
+            let t = Date()
+            let segs = splitIntoSentences(try await transcribeFile(audio) { secs in
+                if showing.value == i { progress?(i, String(format: "transcribing, %.0f seconds done", secs)) }
+            })
+            return (segs, Date().timeIntervalSince(t))
+        }
+    }
+    var next = eps.isEmpty ? nil : transcribe(0)
+    for i in eps.indices {
+        showing.value = i
+        do {
+            progress?(i, "starting")
+            let (segs, secs) = try await next!.value
+            next = i + 1 < eps.count ? transcribe(i + 1) : nil
+            let r = try await labelEpisode(segs, srt: eps[i].srt, transcribeSeconds: secs) { progress?(i, $0) }
+            try await saved(i, r)
+        } catch {
+            next?.cancel()
+            throw error
+        }
+    }
+}
+
+/// A value shared between tasks.
+final class LockedValue<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var v: T
+    init(_ v: T) { self.v = v }
+    var value: T {
+        get { lock.withLock { v } }
+        set { lock.withLock { v = newValue } }
+    }
+}
+
+/// Stage 1 after transcription: match the subtitles and ask the language model about the rest.
+func labelEpisode(_ segs: [TranscriptSegment], srt: String, transcribeSeconds: Double,
+                  progress: (@Sendable (String) -> Void)? = nil) async throws -> EpisodePipelineResult {
     let tB = Date()
     let frac = subtitleMatchFractions(segments: segs, srt: srt)
     let candidates = frac.indices.filter { frac[$0] < subtitleCandidateThreshold }
     let tC = Date()
     let total = candidates.count
-    let labels = await classifyLines(candidates.map { segs[$0].text }, batchSize: 1, progress: { k in
+    let labels = await classifyLines(candidates.map { segs[$0].text }, batchSize: 1, stopOnError: true, progress: { k in
         if k % 10 == 0 { progress?("labelling, \(k) of \(total) phrases") }
     }, waiting: { w in
         if w { progress?("waiting for Apple Intelligence. Keep AD Sync open on screen") }
@@ -49,10 +100,61 @@ func runEpisodePipeline(audio: URL, srt: String,
     }
     return EpisodePipelineResult(
         phrases: out, segments: segs,
-        transcribeSeconds: tB.timeIntervalSince(tA), subtitleSeconds: tC.timeIntervalSince(tB),
+        transcribeSeconds: transcribeSeconds, subtitleSeconds: tC.timeIntervalSince(tB),
         labelSeconds: tD.timeIntervalSince(tC), asked: candidates.count,
         narration: out.filter { $0["narration"] as? Bool == true }.count,
         refused: labels.filter { $0.kind != "narration" && $0.kind != "dialogue" }.count)
+}
+
+/// Stage 2's first step, every episode's audio with everything but voices removed. It needs only the
+/// audio, so it can start with stage 1 and run alongside it, one episode at a time, into `tmp`.
+final class VoiceIsolationJob: @unchecked Sendable {
+    let tmp: URL
+    let files: [URL]
+    private let lock = NSLock()
+    private var finished = 0, failure: Error?, busySeconds = 0.0
+    private var task: Task<Void, Never>?
+
+    init(audio: [URL], tmp: URL) {
+        self.tmp = tmp
+        files = audio.indices.map { tmp.appendingPathComponent("audio\($0).f32") }
+        try? FileManager.default.removeItem(at: tmp)
+        try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let files = files
+        task = Task.detached(priority: .userInitiated) { [lock] in
+            for (n, a) in audio.enumerated() {
+                let t = Date()
+                do {
+                    try Task.checkCancellation()
+                    try saveVoiceIsolated(a, tmp: tmp, to: files[n])
+                } catch {
+                    lock.withLock { self.failure = error }
+                    return
+                }
+                lock.withLock { self.finished = n + 1; self.busySeconds += Date().timeIntervalSince(t) }
+            }
+        }
+    }
+
+    /// Seconds spent isolating so far.
+    var seconds: Double { lock.withLock { busySeconds } }
+
+    /// Episode `n`'s isolated audio, waiting for it if it isn't done yet.
+    func file(_ n: Int) async throws -> URL {
+        while true {
+            let (done, err) = lock.withLock { (finished, failure) }
+            if done > n { return files[n] }
+            if let err { throw err }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+    }
+
+    /// Stop (after the episode in hand) and remove the folder.
+    func discard() async {
+        task?.cancel()
+        await task?.value
+        try? FileManager.default.removeItem(at: tmp)
+    }
 }
 
 struct VoiceEpisodeInput {
@@ -76,26 +178,37 @@ struct VoiceSeasonResult {
 /// Stage 2 for a season. `tmp` is a scratch folder (emptied and removed afterwards).
 func runVoiceStage(_ eps: [VoiceEpisodeInput], tmp: URL,
                    progress: (@Sendable (String) -> Void)? = nil) async throws -> VoiceSeasonResult {
-    try? FileManager.default.removeItem(at: tmp)
-    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: tmp) }
+    try await runVoiceStage(eps, isolation: VoiceIsolationJob(audio: eps.map(\.audio), tmp: tmp), progress: progress)
+}
+
+/// Stage 2 for a season, with voice isolation already started (in the order of `eps`). Its folder is
+/// used for scratch files and removed afterwards.
+func runVoiceStage(_ eps: [VoiceEpisodeInput], isolation: VoiceIsolationJob,
+                   progress: (@Sendable (String) -> Void)? = nil) async throws -> VoiceSeasonResult {
+    do {
+        let r = try await voiceStage(eps, isolation: isolation, progress: progress)
+        await isolation.discard()
+        return r
+    } catch {
+        await isolation.discard()
+        throw error
+    }
+}
+
+private func voiceStage(_ eps: [VoiceEpisodeInput], isolation: VoiceIsolationJob,
+                        progress: (@Sendable (String) -> Void)?) async throws -> VoiceSeasonResult {
+    let tmp = isolation.tmp
 
     // Each episode is decoded once, with everything but voices removed, so the model learns the
     // describer's voice rather than the music and effects under it. The samples (about 85 MB per
     // 22 min episode at 16 kHz) go to a temporary file and are read back one episode at a time:
     // a 22-episode season held in memory (1.9 GB) plus training closed the app on the phone.
     var audio: [URL] = []
-    var decodeSeconds = 0.0
-    for (n, e) in eps.enumerated() {
+    for n in eps.indices {
         progress?("episode \(n + 1) of \(eps.count): isolating voices")
-        let a = Date()
-        let file = tmp.appendingPathComponent("audio\(n).f32")
-        try await Task.detached(priority: .userInitiated) {
-            try saveSamples(try decodeVoiceIsolated(e.audio, tmp: tmp), to: file)
-        }.value
-        decodeSeconds += Date().timeIntervalSince(a)
-        audio.append(file)
+        audio.append(try await isolation.file(n))
     }
+    let decodeSeconds = isolation.seconds
 
     // With enough subtitles, they say which lines are characters. Without, start from the credit lines.
     let subtitleOther = eps.reduce(0) { $0 + $1.phrases.filter { $0.trainingLabel == "other" }.count }

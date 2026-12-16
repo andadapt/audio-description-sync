@@ -14,12 +14,19 @@ let FAN = 10, DT_MIN = 2, DT_MAX = 64, DF_MAX = 80
 
 /// Decode any AVFoundation-readable file to 16 kHz mono Float.
 func decode(_ url: URL) throws -> [Float] {
+    var samples = [Float]()
+    try decodeChunks(url, reserve: { samples.reserveCapacity($0) }) { samples.append(contentsOf: $0) }
+    return samples
+}
+
+/// Decode to 16 kHz mono Float, handing over the samples a piece at a time (`reserve` first gets the
+/// expected count), so a long file needn't be held in memory.
+func decodeChunks(_ url: URL, reserve: (Int) -> Void = { _ in }, _ body: (UnsafeBufferPointer<Float>) throws -> Void) throws {
     let file = try AVAudioFile(forReading: url)
     let out = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: SR, channels: 1, interleaved: false)!
     let conv = AVAudioConverter(from: file.processingFormat, to: out)!
     let inBuf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1 << 16)!
-    var samples = [Float]()
-    samples.reserveCapacity(Int(Double(file.length) * SR / file.processingFormat.sampleRate) + 1024)
+    reserve(Int(Double(file.length) * SR / file.processingFormat.sampleRate) + 1024)
     var done = false
     while !done {
         let outBuf = AVAudioPCMBuffer(pcmFormat: out, frameCapacity: 1 << 16)!
@@ -32,11 +39,10 @@ func decode(_ url: URL) throws -> [Float] {
             } catch { st.pointee = .endOfStream; return nil }
         }
         if let p = outBuf.floatChannelData?[0], outBuf.frameLength > 0 {
-            samples.append(contentsOf: UnsafeBufferPointer(start: p, count: Int(outBuf.frameLength)))
+            try body(UnsafeBufferPointer(start: p, count: Int(outBuf.frameLength)))
         }
         if status == .endOfStream || status == .error { done = true }
     }
-    return samples
 }
 
 /// Log-magnitude spectrogram, bins BIN_LO..<BIN_HI, laid out [frame][bin].

@@ -69,7 +69,8 @@ enum WatchPrep {
         if let first = todo.first {
             await progress(fpMessage(1), name(first))
             try await FingerprintCatalog.buildMissing(files: files, dir: dir, allEpisodes: true) { done, total in
-                if done < total { await progress(fpMessage(done + 1), name(todo[done])) }
+                // Its list is made again inside, so check the index (the Watch tab may have built one meanwhile).
+                if done < total, done < todo.count { await progress(fpMessage(done + 1), name(todo[done])) }
             }
         }
         let narr = narration(files: files, dirs: narrationDirs)

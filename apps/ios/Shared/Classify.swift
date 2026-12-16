@@ -92,7 +92,10 @@ Reply with one line per input line, exactly in the form "<number> narration" or 
 "<number> dialogue", and nothing else.
 """
 
-func classifyLines(_ lines: [String], batchSize: Int = 12, structured: Bool = false,
+/// `stopOnError`: after a line fails (other than a refusal or rate limit, which wait), leave the rest
+/// unasked, marked as errors: the whole episode is redone anyway, and each further line would retry
+/// and fail in turn (with the model unavailable, about 2 s a line: a quarter of an hour for 500 lines).
+func classifyLines(_ lines: [String], batchSize: Int = 12, structured: Bool = false, stopOnError: Bool = false,
                    progress: (@Sendable (Int) -> Void)? = nil,
                    waiting: (@Sendable (Bool) -> Void)? = nil) async -> [ClassifiedLine] {
     var out: [ClassifiedLine] = []
@@ -146,6 +149,10 @@ func classifyLines(_ lines: [String], batchSize: Int = 12, structured: Bool = fa
         for i in start..<end { out.append(ClassifiedLine(index: i, text: lines[i], kind: kinds[i - start])) }
         progress?(end)
         start = end
+        if stopOnError, let e = kinds.first(where: { $0.hasPrefix("error") }) {
+            for i in start..<lines.count { out.append(ClassifiedLine(index: i, text: lines[i], kind: e)) }
+            break
+        }
     }
     return out
 }
