@@ -166,16 +166,19 @@ final class FingerprintCatalog: @unchecked Sendable {
 
     /// Build and save, one at a time, the fingerprints of every episode that is missing or out of date
     /// in `dir`. `progress(done, total)` is called after each. Returns true if any were built.
+    /// `allEpisodes`: `files` is the whole title, so saved episodes not among them are no longer in it
+    /// and are removed. Leave it false when building only some episodes (watching one), so the others'
+    /// fingerprints are kept.
     @discardableResult
-    static func buildMissing(files: [URL], dir: URL,
+    static func buildMissing(files: [URL], dir: URL, allEpisodes: Bool = false,
                              progress: (@Sendable (Int, Int) async -> Void)? = nil) async throws -> Bool {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        // The old one-file catalog (format 1) and episodes no longer in the title.
+        // The old one-file catalog (format 1) and, given the whole title, episodes no longer in it.
         let keep = Set(files.map { $0.deletingPathExtension().lastPathComponent })
         for f in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
             let ext = f.pathExtension
             let old = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map { $0 < Date(timeIntervalSinceNow: -3600) } ?? true
-            if f.lastPathComponent.hasPrefix("catalog.") || ((ext == "fp" || ext == "fpkey") && !keep.contains(f.deletingPathExtension().lastPathComponent))
+            if f.lastPathComponent.hasPrefix("catalog.") || (allEpisodes && (ext == "fp" || ext == "fpkey") && !keep.contains(f.deletingPathExtension().lastPathComponent))
                 || (ext == "tmp" && old) {
                 try? FileManager.default.removeItem(at: f)
             }

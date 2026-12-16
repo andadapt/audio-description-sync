@@ -68,7 +68,7 @@ enum WatchPrep {
         }
         if let first = todo.first {
             await progress(fpMessage(1), name(first))
-            try await FingerprintCatalog.buildMissing(files: files, dir: dir) { done, total in
+            try await FingerprintCatalog.buildMissing(files: files, dir: dir, allEpisodes: true) { done, total in
                 if done < total { await progress(fpMessage(done + 1), name(todo[done])) }
             }
         }
