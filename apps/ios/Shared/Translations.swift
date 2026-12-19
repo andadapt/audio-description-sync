@@ -1,4 +1,4 @@
-// Translated subtitles read by the describer (experiment, off unless switched on per title).
+// Translated subtitles read by the describer (always on: every title, whenever its lines are decided).
 //
 // When a character speaks another language (Elvish, Black Speech), the programme shows English
 // subtitles and the describer reads them out. Those words match the subtitles, so the voice step
