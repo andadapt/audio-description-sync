@@ -75,6 +75,13 @@ struct WatchView: View {
                              : "Off: during an advert break, pause, and resume when the programme comes back.")
                     }
                     Section {
+                        Toggle("Match the TV's speed", isOn: $sync.matchSpeed)
+                    } footer: {
+                        Text(sync.matchSpeed
+                             ? "On: the app works out whether the TV's version runs at a different speed or pitch from the soundtrack, and allows for it. This can take about 10 seconds the first time."
+                             : "Off: turn this on if the app keeps finding the programme and losing it, or can't find it at all. Some films run about 4 percent faster on European TV.")
+                    }
+                    Section {
                         Text(sync.nowShowing)
                             .font(.headline)
                             .accessibilityAddTraits(.isHeader)
@@ -117,6 +124,7 @@ struct WatchView: View {
                             LabeledContent("Episodes with narration timings", value: "\(sync.narrationEpisodes)")
                             LabeledContent("Narration clips", value: "\(sync.clipCount)")
                             LabeledContent("Episodes with cleaned narration", value: "\(sync.cleanedEpisodes)")
+                            LabeledContent("Speed", value: sync.speedName)
                             LabeledContent("Estimates saved", value: "\(sync.eventCount)")
                         }
                     }

@@ -32,9 +32,22 @@ final class SyncController {
             if let engine { let on = autoAdverts; work.async { engine.detectAdverts = on } }
         }
     }
+    /// Watch tab switch "Match the TV's speed": on, the engine works out whether the TV's version runs at
+    /// another speed or pitch than the soundtrack (SpeedMatch.swift) and allows for it. Off: as heard.
+    var matchSpeed = UserDefaults.standard.bool(forKey: "sync.matchSpeed") {
+        didSet {
+            UserDefaults.standard.set(matchSpeed, forKey: "sync.matchSpeed")
+            guard matchSpeed != oldValue else { return }
+            if !matchSpeed { speedName = SpeedVariant.normal.name }
+            if let engine { let on = matchSpeed; work.async { engine.matchSpeed = on } }
+        }
+    }
+    /// The speed difference in use (SpeedVariant.name); remembered per title.
+    private(set) var speedName = SpeedVariant.normal.name
+    private var speedKey: String { "sync.speed.\(titleID)" }
     private var inAdvertBreak = false
     private var player: NarrationPlayer?
-    private var anchor: (episode: String, ref: Double, wall: Double, confident: Bool)?
+    private var anchor: (episode: String, ref: Double, wall: Double, confident: Bool, rate: Double)?
     private var plays: [SyncEvent] = []
     private var playTimer: Timer?
 
@@ -177,6 +190,9 @@ final class SyncController {
         let engine = SyncEngine(catalog: catalog)
         engine.settleSeconds = SETTLE_S     // find it, then go with the show; the viewer pauses or re-syncs
         engine.detectAdverts = autoAdverts
+        engine.matchSpeed = matchSpeed
+        let speed = matchSpeed ? SpeedVariant.named(UserDefaults.standard.string(forKey: speedKey)) : .normal
+        engine.startVariant(speed); speedName = speed.name
         engine.onlyEpisode = chosenEpisode.flatMap { catalog.names.firstIndex(of: $0) }
         // Where the describer talks (from the phone's own pipeline runs, else the bundled copies), so
         // tracking can coast through narration the TV doesn't have.
@@ -233,7 +249,7 @@ final class SyncController {
         }
         try? FileManager.default.removeItem(at: logURL)
         let info: [String: Any] = ["started": Date().timeIntervalSince1970, "title": titleName, "titleID": titleID,
-                                   "episode": chosenEpisode ?? "season", "adverts": autoAdverts]
+                                   "episode": chosenEpisode ?? "season", "adverts": autoAdverts, "matchSpeed": matchSpeed]
         if let d = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted]) { try? d.write(to: sessionURL, options: .atomic) }
         heardBeeps = false; eventCount = 0; plays = []; anchor = nil
         player?.start()
@@ -395,6 +411,16 @@ final class SyncController {
             if !heardBeeps { heardBeeps = true; announce("Heard the sync beeps.") }
             return
         }
+        if e.kind == "speed" {
+            // The place found before was at the wrong speed; the right one follows in a moment.
+            anchor = nil; confident = false; lastAnnounced = nil; inAdvertBreak = false; episode = nil; position = nil
+            guard matchSpeed else { return }
+            speedName = e.state
+            UserDefaults.standard.set(e.state, forKey: speedKey)
+            status = "Adjusting to the TV's speed…"
+            announce(status)
+            return
+        }
         if e.kind == "paused" || e.kind == "resync" || e.kind == "gap" { anchor = nil; confident = false; lastAnnounced = nil; inAdvertBreak = false; return }
         if isPaused { return }
         if e.kind == "advert" {
@@ -406,7 +432,7 @@ final class SyncController {
         }
         confident = e.confident ?? false
         if let ep = e.episode, let pos = e.position, ["lock", "track", "coast"].contains(e.kind) {
-            anchor = (ep, pos, e.wall, confident)
+            anchor = (ep, pos, e.wall, confident, e.rate ?? 1)
         } else if e.kind == "lost" {
             anchor = nil
         }
@@ -440,6 +466,7 @@ final class SyncController {
         }
         guard let player else { return }
         if playNarration && !headphonesGone {
+            player.rate = anchor?.rate ?? 1
             player.update(episode: anchor?.episode, ref: anchor?.ref, wall: anchor?.wall ?? 0, confident: anchor?.confident ?? false)
         } else {
             player.stop()

@@ -143,6 +143,7 @@ case "synctest":
     // ADVERTS=1: detect advert breaks (watch-through mode). AD_DEBUG=1 prints each free check's evidence.
     if ProcessInfo.processInfo.environment["ADVERTS"] == "1" { engine.detectAdverts = true }
     let env = ProcessInfo.processInfo.environment
+    if env["SPEED"] == "1" { engine.matchSpeed = true }      // SPEED=1: the Watch tab's "Match the TV's speed"
     if let v = env["AD_MIN_PEAKS"].flatMap(Int.init) { AD_MIN_PEAKS = v }
     if let v = env["AD_MAX_VOTES"].flatMap(Int.init) { AD_MAX_VOTES = v }
     if let v = env["AD_CHECKS"].flatMap(Int.init) { AD_CHECKS = v }
@@ -167,8 +168,8 @@ case "synctest":
     }
     print("narration intervals:", engine.narration.map(\.count))
     engine.onEvent = { e in
-        if e.kind == "lock" || e.kind == "lost" || e.kind == "advert" {
-            print(String(format: "%7.1f s  %@ %@ %@", e.micTime, e.kind, e.episode ?? "", e.position.map { String(format: "%.2f", $0) } ?? ""))
+        if e.kind == "lock" || e.kind == "lost" || e.kind == "advert" || e.kind == "speed" {
+            print(String(format: "%7.1f s  %@ %@ %@", e.micTime, e.kind == "speed" ? "speed (\(e.state))" : e.kind, e.episode ?? "", e.position.map { String(format: "%.2f", $0) } ?? ""))
         }
     }
     t0 = now()

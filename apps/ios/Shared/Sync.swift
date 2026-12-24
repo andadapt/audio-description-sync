@@ -62,6 +62,10 @@ var AD_NARRATION_LOUD = 0.0
 // (Prime carries on from where it stopped). 0 = off.
 var AD_CATCHUP_MIN = 5.0, AD_CATCHUP_MAX = 180.0
 
+// Speed matching: how much sound each probe looks up, how often, and what makes a clear winner (votes,
+// and the lead over the next best variant). Not following anything for PROBE_AGAIN_S: check again.
+var PROBE_S = 8.0, PROBE_EVERY = 2.0, PROBE_MIN_VOTES = 20, PROBE_LEAD = 1.5, PROBE_AGAIN_S = 15.0
+
 /// Fingerprints of a season, plus the reference audio (16 kHz Int16) for fine verification.
 final class FingerprintCatalog: @unchecked Sendable {
     private(set) var names: [String] = []
@@ -384,6 +388,7 @@ struct SyncEvent: Codable {
     let position: Double?     // reference (AD track) time at the END of the window = "now"
     let votes: Int?
     let verify: Double?
+    var rate: Double? = nil      // soundtrack seconds per real second, when not 1 (SpeedMatch.swift)
 }
 
 /// Plain matched filter (normalised cross-correlation): where does `t` best fit inside `x`, and how
@@ -468,6 +473,89 @@ final class SyncEngine {
     /// Mac CLI: each free check's advert evidence (mic time, correlation, peaks, votes, level ratio).
     var adDebug: ((Double, Double, Double, (peaks: Int, near: Int, best: Int, second: Int)) -> Void)?
 
+    // Speed matching (SpeedMatch.swift). When the TV runs at another speed or pitch than the soundtrack,
+    // the mic's sound is converted before anything below sees it, so `heard`, `buf`, `micTime` and every
+    // time in here are soundtrack seconds, not real ones.
+    /// Work out whether the TV's version runs at another speed or pitch. Off: sound is used as heard.
+    var matchSpeed = false {
+        didSet {
+            guard matchSpeed != oldValue else { return }
+            probing = matchSpeed; probeWinner = nil; raw.removeAll(); rawSinceProbe = 0
+            if !matchSpeed { setVariant(.normal) }
+        }
+    }
+    private(set) var variant = SpeedVariant.normal
+    private var warp: SpeedWarp?
+    private var raw: [Float] = []             // the last PROBE_S of sound as heard, while probing
+    private var rawSinceProbe = 0
+    private var probing = false               // still deciding (starts, re-syncs, or nothing found for a while)
+    private var probeWinner: (variant: SpeedVariant, ep: Int, time: Double, at: Double)?
+    private var rawHeard = 0.0                // real seconds received
+    private var lastFollowing = 0.0           // ...when a programme was last being followed
+
+    /// Start with the variant this title needed last time (it's still checked).
+    func startVariant(_ v: SpeedVariant) { if matchSpeed { variant = v; warp = v == .normal ? nil : SpeedWarp(v) } }
+
+    /// Change the conversion. Timings from the old one mean nothing now, so find the programme again.
+    private func setVariant(_ v: SpeedVariant, near: (ep: Int, time: Double)? = nil, votes: Int? = nil) {
+        guard v != variant else { return }
+        variant = v; warp = v == .normal ? nil : SpeedWarp(v)
+        locked = nil; lockedAt = nil; failures = 0; recentOK = false; coastSince = nil; candidates.removeAll()
+        distinctConfirmed = false; challenger = nil; adChecks = 0; adFrom = nil; inAdvert = false; micLevel = nil
+        hint = near
+        buf.removeAll(); bufStart = heard; nextStep = heard + Int(LOOKUP_S * SR); nextChirp = heard + Int(CHIRP_WINDOW * SR)
+        var e = SyncEvent(wall: lastWall, micTime: Double(heard) / SR, kind: "speed", state: v.name,
+                          episode: near.map { catalog.names[$0.ep] }, position: near?.time, votes: votes, verify: nil)
+        e.confident = false; e.rate = v.rate == 1 ? nil : v.rate
+        events.append(e); onEvent?(e)
+    }
+
+    /// Look the last PROBE_S up as every variant would hear it. The right one gets far more votes; two
+    /// wins in a row that agree on the place decide it.
+    private func probeSpeed(wallAtEnd wall: Double) {
+        var results: [(v: SpeedVariant, m: FingerprintCatalog.Match, len: Double)] = []
+        for v in SpeedVariant.all {
+            let q = v == .normal ? raw : SpeedWarp(v).process(raw)
+            if let m = catalog.query(q, only: onlyEpisode) { results.append((v, m, Double(raw.count) / SR * v.rate)) }
+        }
+        results.sort { $0.m.votes > $1.m.votes }
+        guard let w = results.first, w.m.votes >= PROBE_MIN_VOTES, w.m.distinctive,
+              results.count < 2 || Double(w.m.votes) >= PROBE_LEAD * Double(results[1].m.votes) else { probeWinner = nil; return }
+        let time = w.m.time + w.len                // soundtrack time now
+        defer { probeWinner = (w.v, w.m.episode, time, rawHeard) }
+        guard let p = probeWinner, p.variant == w.v, p.ep == w.m.episode,
+              abs(time - p.time - (rawHeard - p.at) * w.v.rate) < 0.15 else { return }
+        probing = false
+        guard w.v != variant else { return }
+        setVariant(w.v, near: (w.m.episode, time), votes: w.m.votes)
+        // Give the engine the sound just heard, converted, so it finds its place at once.
+        let chunk = Int(0.1 * SR), all = raw
+        for i in stride(from: 0, to: all.count, by: chunk) {
+            let j = min(all.count, i + chunk)
+            convert(Array(all[i..<j]), wallAtEnd: wall - Double(all.count - j) / SR)
+        }
+    }
+
+    private func convert(_ x: [Float], wallAtEnd: Double) {
+        guard let warp else { feed(x, wallAtEnd: wallAtEnd); return }
+        let y = warp.process(x)
+        if !y.isEmpty { feed(y, wallAtEnd: wallAtEnd - warp.delay) }
+    }
+
+    /// Feed 16 kHz mono samples as heard. `wallAtEnd` is the wall-clock time of the last sample.
+    func append(_ x: [Float], wallAtEnd: Double) {
+        convert(x, wallAtEnd: wallAtEnd)
+        guard matchSpeed else { return }
+        rawHeard += Double(x.count) / SR
+        if locked != nil || inAdvert || paused { lastFollowing = rawHeard }
+        if !probing && rawHeard - lastFollowing > PROBE_AGAIN_S { probing = true; probeWinner = nil }
+        guard probing, !paused, !inAdvert else { raw.removeAll(); rawSinceProbe = 0; return }
+        raw += x; rawSinceProbe += x.count
+        let keep = Int(PROBE_S * SR)
+        if raw.count > keep { raw.removeFirst(raw.count - keep) }
+        if raw.count == keep, rawSinceProbe >= Int(PROBE_EVERY * SR) { rawSinceProbe = 0; probeSpeed(wallAtEnd: wallAtEnd) }
+    }
+
     init(catalog: FingerprintCatalog) { self.catalog = catalog }
 
     private func narrationShare(_ ep: Int, _ a: Double, _ b: Double) -> Double {
@@ -513,7 +601,9 @@ final class SyncEngine {
     /// (one good lookup near the expected place is enough, as after a pause).
     func noteGap(seconds: Double) {
         guard seconds > 0 else { return }
-        heard += Int(seconds * SR)
+        heard += Int(seconds * variant.rate * SR)
+        if warp != nil { warp = SpeedWarp(variant) }
+        raw.removeAll(); rawSinceProbe = 0; probeWinner = nil
         nextChirp = heard
         log("gap", lastWall, heard, ep: locked?.ep, pos: locked.map { $0.start + Double(heard) / SR }, verify: seconds)
         if !paused && locked != nil { resync(nearLast: true) }
@@ -523,6 +613,8 @@ final class SyncEngine {
     /// Start finding the programme again: after a pause (`nearLast`: expect it near where it was
     /// paused, so one good lookup there is enough), or a fresh search after an ad, skip or new episode.
     func resync(nearLast: Bool) {
+        raw.removeAll(); rawSinceProbe = 0; probeWinner = nil
+        if !nearLast && matchSpeed { probing = true }
         if !nearLast { hint = nil } else if !paused, let L = locked { hint = (L.ep, L.start + Double(heard) / SR) }
         paused = false; inAdvert = false; adChecks = 0; adFrom = nil
         locked = nil; lockedAt = nil; failures = 0; recentOK = false; coastSince = nil; candidates.removeAll(); distinctConfirmed = false; challenger = nil
@@ -536,19 +628,18 @@ final class SyncEngine {
         locked.map { (catalog.names[$0.ep], $0.start + Double(heard) / SR) }
     }
 
-    /// Feed 16 kHz mono samples. `wallAtEnd` is the wall-clock time of the last sample.
     private var lastWall = 0.0
-    func append(_ x: [Float], wallAtEnd: Double) {
+    private func feed(_ x: [Float], wallAtEnd: Double) {
         lastWall = wallAtEnd
         buf += x; heard += x.count
         let keep = Int(12 * SR)
         if buf.count > keep { let d = buf.count - keep; buf.removeFirst(d); bufStart += d }
         while heard >= nextChirp {
-            detectChirp(wallAtEnd: wallAtEnd - Double(heard - nextChirp) / SR, endSample: nextChirp)
+            detectChirp(wallAtEnd: wallAtEnd - Double(heard - nextChirp) / SR / variant.rate, endSample: nextChirp)
             nextChirp += Int(CHIRP_EVERY * SR)
         }
         while heard >= nextStep {
-            step(wallAtEnd: wallAtEnd - Double(heard - nextStep) / SR, endSample: nextStep)
+            step(wallAtEnd: wallAtEnd - Double(heard - nextStep) / SR / variant.rate, endSample: nextStep)
             nextStep += Int((freeRunning ? FREE_CHECK_EVERY : confident ? TRACK_EVERY : 1.0) * SR)
         }
     }
@@ -564,6 +655,7 @@ final class SyncEngine {
                           state: locked == nil ? "searching" : (failures == 0 ? "locked" : "doubtful"),
                           episode: ep.map { catalog.names[$0] }, position: pos, votes: votes, verify: verify)
         e.confident = confident
+        if variant.rate != 1 { e.rate = variant.rate }
         events.append(e); onEvent?(e)
     }
 

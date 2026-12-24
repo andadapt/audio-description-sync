@@ -23,6 +23,9 @@ final class NarrationPlayer {
     private var currentToken = 0
     /// Extra delay the user can add (positive = later), seconds.
     var adjustment: Double = 0
+    /// Soundtrack seconds per real second (not 1 when the TV's version runs at another speed). Lines
+    /// start at the right moment but are spoken at their own speed.
+    var rate: Double = 1
     var onPlay: ((NarrationClip, Double) -> Void)?     // clip, wall time it should be heard
 
     init(engine: AVAudioEngine, episodeFiles: [URL], narration: [String: [(start: Double, end: Double)]]) {
@@ -93,13 +96,13 @@ final class NarrationPlayer {
     func update(episode ep: String?, ref: Double?, wall: Double, confident: Bool) {
         guard let ep, let ref, let file = files[ep] else { cut(); return }
         let now = Date().timeIntervalSince1970
-        let refNow = ref + (now - wall)
+        let refNow = ref + (now - wall) * rate
         // Moved back (re-sync, rewind): lines from there on may play again.
         if let last = lastRefNow, refNow < last - 2 { played.removeAll() }
         lastRefNow = refNow
         if let c = current {
-            let expected = playingTimeline.map { $0.ref + (now - $0.wall) } ?? refNow
-            if c.episode != ep || abs(refNow - expected) > 0.25 || refNow > c.end + 0.5 { cut() } else { return }
+            let expected = playingTimeline.map { $0.ref + (now - $0.wall) * rate } ?? refNow
+            if c.episode != ep || abs(refNow - expected) > 0.25 || refNow > c.end + 0.5 + max(0, rate - 1) * (c.end - c.start) { cut() } else { return }
         }
         guard confident else { return }
         // What to play: the clip that was cut off (from where we are now), else the next clip or
@@ -114,7 +117,7 @@ final class NarrationPlayer {
         let session = AVAudioSession.sharedInstance()
         let outDelay = session.outputLatency + session.ioBufferDuration
         let sr = file.processingFormat.sampleRate
-        var startRef = from, lead = from - refNow                // seconds until it should be heard
+        var startRef = from, lead = (from - refNow) / rate                // seconds until it should be heard
         if lead < 0 { startRef = refNow; lead = 0 }               // joined late: start mid-clip, now
         let hearAt = now + lead + adjustment
         let playAt = hearAt - outDelay
