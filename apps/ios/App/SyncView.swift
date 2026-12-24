@@ -33,8 +33,8 @@ final class SyncController {
         }
     }
     /// Watch tab switch "Match the TV's speed": on, the engine works out whether the TV's version runs at
-    /// another speed or pitch than the soundtrack (SpeedMatch.swift) and allows for it. Off: as heard.
-    var matchSpeed = UserDefaults.standard.bool(forKey: "sync.matchSpeed") {
+    /// another speed or pitch than the soundtrack (SpeedMatch.swift) and allows for it. On unless the viewer turns it off. Off: as heard.
+    var matchSpeed = UserDefaults.standard.object(forKey: "sync.matchSpeed") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(matchSpeed, forKey: "sync.matchSpeed")
             guard matchSpeed != oldValue else { return }

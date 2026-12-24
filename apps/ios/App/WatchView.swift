@@ -79,7 +79,7 @@ struct WatchView: View {
                     } footer: {
                         Text(sync.matchSpeed
                              ? "On: the app works out whether the TV's version runs at a different speed or pitch from the soundtrack, and allows for it. This can take about 10 seconds the first time."
-                             : "Off: turn this on if the app keeps finding the programme and losing it, or can't find it at all. Some films run about 4 percent faster on European TV.")
+                             : "Off: sound is matched only at the soundtrack's own speed. Turn this on if the app keeps finding the programme and losing it, or can't find it at all. Some films run about 4 percent faster on European TV.")
                     }
                     Section {
                         Text(sync.nowShowing)
