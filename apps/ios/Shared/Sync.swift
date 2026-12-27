@@ -258,11 +258,11 @@ final class FingerprintCatalog: @unchecked Sendable {
         for (h, t) in hashes(pk) {
             var i = lowerBound(h)
             while i < H.count && H[i] == h {
-                if only == nil || Int(E[i]) == only! { votes[Int64(E[i]) * 1_000_000 + Int64(T[i] - t) + 500_000, default: 0] += 1 }
+                if only == nil || Int(E[i]) == only! { votes[Int64(E[i]) * Self.perEpisode + Int64(T[i] - t) + Self.zeroFrame, default: 0] += 1 }
                 i += 1
             }
         }
-        let expected = Int64(ep) * 1_000_000 + Int64((time * SR / Double(HOP)).rounded()) + 500_000
+        let expected = Int64(ep) * Self.perEpisode + Int64((time * SR / Double(HOP)).rounded()) + Self.zeroFrame
         let near = (-3...3).reduce(0) { $0 + (votes[expected + Int64($1)] ?? 0) }
         var best: (k: Int64, n: Int) = (0, 0)
         for (k, n) in votes { let s = n + (votes[k - 1] ?? 0) + (votes[k + 1] ?? 0); if s > best.n { best = (k, s) } }
@@ -288,6 +288,11 @@ final class FingerprintCatalog: @unchecked Sendable {
     /// Where in the catalog does this snippet (16 kHz mono) come from? `time` is the reference
     /// time of the snippet's first sample.
     /// `only`: count votes for this episode alone (the viewer said which episode is on).
+    /// Votes are counted per episode and start frame, packed into one number. There must be room for every
+    /// frame of the longest film: at half a million (2 hours 13 minutes) a longer one ran into the
+    /// next episode's numbers, and matching its last part closed the app.
+    private static let perEpisode: Int64 = 100_000_000, zeroFrame: Int64 = 50_000_000
+
     func query(_ q: [Float], only: Int? = nil) -> Match? {
         let (S, frames, bins) = spectrogram(q)
         let qh = hashes(peaks(S, frames, bins))
@@ -297,7 +302,7 @@ final class FingerprintCatalog: @unchecked Sendable {
             var i = lowerBound(h)
             while i < H.count && H[i] == h {
                 if let only, Int(E[i]) != only { i += 1; continue }
-                let key = Int64(E[i]) * 1_000_000 + Int64(T[i] - t) + 500_000
+                let key = Int64(E[i]) * Self.perEpisode + Int64(T[i] - t) + Self.zeroFrame
                 votes[key, default: 0] += 1
                 i += 1
             }
@@ -309,11 +314,11 @@ final class FingerprintCatalog: @unchecked Sendable {
             let s = n + (votes[k - 1] ?? 0) + (votes[k + 1] ?? 0)
             if s > best.n || (s == best.n && k < best.key) { best = (k, s) }   // ties: lowest key, so runs repeat exactly
         }
-        let ep = Int(best.key / 1_000_000)
-        let tRef = Double(best.key % 1_000_000 - 500_000) * Double(HOP) / SR
+        let ep = Int(best.key / Self.perEpisode)
+        let tRef = Double(best.key % Self.perEpisode - Self.zeroFrame) * Double(HOP) / SR
         var second = 0
         for (k, n) in votes where n * 3 > second {
-            if k / 1_000_000 == best.key / 1_000_000 && abs(k - best.key) <= 40 { continue }
+            if k / Self.perEpisode == best.key / Self.perEpisode && abs(k - best.key) <= 40 { continue }
             second = max(second, n + (votes[k - 1] ?? 0) + (votes[k + 1] ?? 0))
         }
         let (t, conf) = refine(q, episode: ep, around: tRef, search: 0.1)
