@@ -20,7 +20,7 @@ Everything runs on the phone. More detail, written to be shared by both the iPho
   - `App/`: the app's screens and services (Library, Watch, Settings, AudioVault, OpenSubtitles).
   - `Shared/`: the analysis and sync engine, shared with the Mac command-line tool.
   - `MacCLI/`: a Mac command-line tool (`adlab`) that runs the same engine for testing.
-- `apps/android/`: the planned Android app (not started).
+- `apps/android/`: the sync engine for the planned Android app. There is no app yet.
 - `apps/labeller/`: a small web page for hand-checking narration clips.
 - `tools/`: Python and Swift scripts used on a Mac to build answer keys, score results and simulate syncing.
 - `docs/`: design notes shared across platforms.
